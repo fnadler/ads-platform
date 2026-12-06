@@ -1,20 +1,18 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { IconeExterno, IconeSeta, IconeVoltar } from "@/components/Icones";
-import { Aviso, BotaoLink, Etiqueta, Titulo } from "@/components/ui";
+import { IconeSeta, IconeVoltar } from "@/components/Icones";
+import { BotaoLink, Etiqueta, Titulo } from "@/components/ui";
 import { exigirGestao } from "@/lib/auth/sessao";
 import { linkGerenciador } from "@/lib/campanhas/lista";
 import { carregarMetas } from "@/lib/campanhas/metas";
-import { situacaoPelosAnuncios, veiculacaoPelosAnuncios } from "@/lib/campanhas/veiculacao";
+import { situacaoPelosAnuncios } from "@/lib/campanhas/veiculacao";
 import { carregarRastreio, rotuloSaude } from "@/lib/rastreio/situacao";
 import { rotaDesempenho, rotaOrg } from "@/lib/rotas";
-import { CartaoEstrutura } from "../CartaoEstrutura";
 import { CartaoMetas } from "../CartaoMetas";
-import { CartaoVeiculacao } from "../CartaoVeiculacao";
+import { GestaoCampanha } from "../GestaoCampanha";
 
-// Gerenciar › campanha criada no Gerenciador de Anúncios (endereço pelo id da Meta). Aqui se pausa e reativa a
-// campanha, os conjuntos e os anúncios, e se muda verba, data de fim e nomes; criar anúncios e mudar o
-// público ainda é no Gerenciador.
+// Gerenciar › campanha criada no Gerenciador de Anúncios (endereço pelo id da Meta). A gestão do dia a dia é a
+// mesma das montadas aqui (GestaoCampanha); criar anúncios e mudar o público ainda é no Gerenciador.
 
 export async function CampanhaExterna({ slug, metaId }: { slug: string; metaId: string }) {
   const { org, supabase } = await exigirGestao(slug);
@@ -65,38 +63,17 @@ export async function CampanhaExterna({ slug, metaId }: { slug: string; metaId: 
       </Titulo>
 
       <div className="grid gap-6">
-        <Aviso>
-          Esta campanha foi criada direto no Gerenciador de Anúncios. Aqui você pausa e reativa campanha, conjuntos e anúncios e muda verba, datas e nomes. Também dá para excluir. Para criar anúncios ou mudar o público, ainda use o Gerenciador.
-          {gerenciador && (
-            <>
-              {" "}
-              <a href={gerenciador} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-medium">
-                Abrir no Gerenciador <IconeExterno tamanho={14} />
-              </a>
-            </>
-          )}
-        </Aviso>
-
-        <CartaoVeiculacao
-          supabase={supabase}
-          orgId={org.id}
-          fuso={org.fuso}
-          metaCampaignId={metaId}
-          veiculacao={veiculacaoPelosAnuncios(status)}
-          publicacaoAtiva={conexao?.status === "ativa"}
-          rotaConfiguracoes={rotaOrg(slug, "/configuracoes")}
-          rotaBalanco={`${rotaDesempenho(slug, metaId)}?aba=balanco`}
-        />
-
-        <CartaoMetas orgId={org.id} metaCampaignId={metaId} metas={metas} funil={org.funil} moeda={org.moeda} />
-
-        <CartaoEstrutura
+        <GestaoCampanha
           supabase={supabase}
           org={org}
           metaCampaignId={metaId}
           podeAgir
           publicacaoAtiva={conexao?.status === "ativa"}
           rotaConfiguracoes={rotaOrg(slug, "/configuracoes")}
+          rotaBalanco={`${rotaDesempenho(slug, metaId)}?aba=balanco`}
+          linkGerenciador={gerenciador}
+          montadaAqui={null}
+          meio={<CartaoMetas orgId={org.id} metaCampaignId={metaId} metas={metas} funil={org.funil} moeda={org.moeda} />}
         />
       </div>
     </>

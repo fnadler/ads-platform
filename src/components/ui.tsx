@@ -160,11 +160,14 @@ export function Indicador({
   detalhe,
   destaque,
   explica,
+  acao,
 }: {
   rotulo: ReactNode;
   valor: ReactNode;
   detalhe?: ReactNode;
   destaque?: boolean;
+  /** Ação ligada ao número (ex.: "Mudar verba"), embaixo dele. */
+  acao?: ReactNode;
   /** Termo do glossário: mostra o "?" com a explicação ao lado do nome. */
   explica?: IdTermo;
 }) {
@@ -173,6 +176,7 @@ export function Indicador({
       <div className="text-sm text-ink-2">{explica ? <Termo id={explica}>{rotulo}</Termo> : rotulo}</div>
       <span className="num-display text-2xl text-ink sm:text-[28px] sm:leading-9">{valor}</span>
       {detalhe && <span className="text-xs text-ink-3">{detalhe}</span>}
+      {acao && <div className="mt-auto pt-2">{acao}</div>}
     </div>
   );
 }

@@ -5,6 +5,7 @@ import type { Resultado } from "@/components/Formulario";
 import { Modal } from "@/components/Modal";
 import { Aviso, Botao, Campo } from "@/components/ui";
 import { planoTransferencia, restantePorDia, type Orcamento, type TipoVerba } from "@/lib/campanhas/gestao";
+import { pausarCampanha, reativarCampanha } from "@/lib/campanhas/acoes";
 import { excluir, mudarFim, mudarSituacao, mudarVerba, renomear, transferirVerba, trocarEvento, trocarPublico } from "@/lib/campanhas/gestaoAcoes";
 import type { OpcaoPublico } from "@/lib/campanhas/opcoesPublico";
 import { EVENTOS } from "@/lib/publicacao/modelo";
@@ -26,6 +27,7 @@ export interface ContextoGestao {
 type Objeto = "campanha" | "conjunto" | "anuncio";
 
 export type Pedido =
+  | { tipo: "campanha"; acao: "pausar" | "reativar"; nome: string }
   | { tipo: "situacao"; objeto: "conjunto" | "anuncio"; alvo: string; nome: string; acao: "pausar" | "reativar"; outrosNoAr: number }
   | { tipo: "verba"; objeto: "campanha" | "conjunto"; alvo: string; nome: string; verba: { tipo: TipoVerba; valor: number; gasto: number; fim: string | null } }
   | { tipo: "fim"; objeto: "campanha" | "conjunto"; alvo: string; nome: string; atual: string; conjuntos: number; total: { valor: number; gasto: number } | null }
@@ -37,6 +39,7 @@ export type Pedido =
 
 
 const TITULO: Record<Pedido["tipo"], string> = {
+  campanha: "Pausar ou reativar a campanha",
   situacao: "Pausar ou reativar",
   verba: "Mudar a verba",
   fim: "Mudar a data de fim",
@@ -50,7 +53,9 @@ const TITULO: Record<Pedido["tipo"], string> = {
 const NOME_OBJETO: Record<Objeto, string> = { campanha: "campanha", conjunto: "conjunto", anuncio: "anúncio" };
 
 const tituloDe = (p: Pedido) =>
-  p.tipo === "situacao"
+  p.tipo === "campanha"
+    ? `${p.acao === "pausar" ? "Pausar" : "Reativar"} a campanha`
+    : p.tipo === "situacao"
     ? `${p.acao === "pausar" ? "Pausar" : "Reativar"} ${NOME_OBJETO[p.objeto]}`
     : p.tipo === "excluir"
       ? `Excluir ${NOME_OBJETO[p.objeto]}`
@@ -74,6 +79,7 @@ export function BotaoGestao({ pedido, ctx, rotulo, variante = "secundario" }: { 
         {rotulo}
       </Botao>
       <Modal aberto={aberto} aoFechar={fechar} titulo={tituloDe(pedido)}>
+        {pedido.tipo === "campanha" && <FormCampanha key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
         {pedido.tipo === "situacao" && <FormSituacao key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
         {pedido.tipo === "verba" && <FormVerba key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
         {pedido.tipo === "fim" && <FormFim key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
@@ -167,6 +173,35 @@ function CampoValor({ rotulo, name, valor, aoMudar }: { rotulo: string; name: st
 }
 
 // ───────────────────────────── Pausar / reativar ─────────────────────────────
+
+function FormCampanha({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "campanha" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const pausar = p.acao === "pausar";
+  const [estado, enviar, enviando] = useActionState(pausar ? pausarCampanha : reativarCampanha, null);
+  const [confirmacao, setConfirmacao] = useState("");
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  const itens: ReactNode[] = pausar
+    ? [
+        <>“{p.nome}” para de gastar em alguns minutos.</>,
+        "Conjuntos e anúncios ficam como estão: ao reativar, volta exatamente o que estava no ar.",
+        "Pausar e reativar faz a Meta recomeçar o aprendizado, e os primeiros dias depois da volta costumam custar mais. Se o motivo é verba, reduzir a verba costuma ser melhor.",
+      ]
+    : [<>“{p.nome}” volta a veicular em alguns minutos, com os conjuntos e anúncios que estavam no ar antes da pausa.</>, "A verba volta a ser gasta a partir de agora."];
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} />
+      <Passos itens={itens} />
+      {!pausar && <Campo rotulo="Digite ATIVAR para confirmar" name="confirmacao" autoComplete="off" value={confirmacao} onChange={(e) => setConfirmacao(e.target.value)} />}
+      <Rodape
+        estado={estado}
+        enviando={enviando}
+        rotulo={pausar ? "Pausar campanha" : "Reativar campanha"}
+        variante={pausar ? "perigo" : "peso"}
+        desabilitado={!pausar && confirmacao.trim() !== "ATIVAR"}
+        fechar={fechar}
+      />
+    </form>
+  );
+}
 
 function FormSituacao({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "situacao" }>; ctx: ContextoGestao; fechar: () => void }) {
   const [estado, enviar, enviando] = useActionState(mudarSituacao, null);
