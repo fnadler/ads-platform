@@ -11,7 +11,7 @@ import { ClienteMetaEscrita, lerPrerequisitos } from "@/lib/integracoes/metaEscr
 import { rotaOrg } from "@/lib/rotas";
 import { criarClienteAdmin } from "@/lib/supabase/admin";
 import { BUCKET_UPLOADS, carregarContextoPublicacao } from "./job";
-import { CHAMADAS, nomeDaEdicao, problemaDestino, payloadCampanha, problemasDosCriativos, validarRascunho, type CriativoRascunho } from "./modelo";
+import { CHAMADAS, criativosParaCopiar, nomeDaEdicao, problemaDestino, payloadCampanha, problemasDosCriativos, rascunhoDaCopia, validarRascunho, type CriativoRascunho } from "./modelo";
 
 // Ações do assistente de campanhas. Gestor monta e envia; o dono conecta a credencial de publicação e
 // define Página, Instagram, conjunto de dados e o teto de verba. Ativar (começar a gastar) pede confirmação.
@@ -212,6 +212,92 @@ export async function excluirRascunho(_: Resultado, dados: FormData): Promise<Re
     return { erro: mensagem(e) };
   }
   redirect(rotaOrg(String(dados.get("slug")), "/campanhas"));
+}
+
+/**
+ * Duplicar: um rascunho novo com a mesma verba, evento, públicos, página e anúncios (a versão mais recente de cada),
+ * para ajustar e publicar como campanha nova. Os arquivos são copiados (a cópia não depende da original); a mídia
+ * já enviada à Meta é reaproveitada quando a conta de anúncios é a mesma.
+ */
+export async function duplicarCampanha(_: Resultado, dados: FormData): Promise<Resultado> {
+  const orgId = String(dados.get("organizacao_id"));
+  const id = String(dados.get("id"));
+  const slug = String(dados.get("slug"));
+  let novoId: string;
+  try {
+    const { usuario, supabase } = await acessoOrganizacao(orgId, "gestor");
+    const admin = criarClienteAdmin();
+    const [{ data: origem }, { data: criativos }, { data: conjuntos }, { data: config }, { data: org }, { data: nomes }] = await Promise.all([
+      admin.from("campanhas_assistente").select("id, nome, rascunho, account_id").eq("id", id).eq("organizacao_id", orgId).maybeSingle(),
+      admin.from("criativos_assistente").select("*").eq("campanha_id", id).eq("organizacao_id", orgId).order("ordem").order("criado_em"),
+      admin.from("conjuntos_assistente").select("publico_id, meta_adset_id").eq("campanha_id", id).eq("organizacao_id", orgId).order("ordem"),
+      admin.from("config_publicacao").select("account_id").eq("organizacao_id", orgId).maybeSingle(),
+      admin.from("organizacoes").select("fuso").eq("id", orgId).single(),
+      admin.from("campanhas_assistente").select("nome").eq("organizacao_id", orgId),
+    ]);
+    if (!origem) return { erro: "Campanha não encontrada." };
+
+    // Públicos como os conjuntos estão hoje (sem os excluídos na Meta): podem ter sido trocados depois de publicar.
+    let publicosAtuais: string[] | undefined;
+    if (conjuntos?.length) {
+      const ids = conjuntos.map((j) => j.meta_adset_id).filter((x): x is string => !!x);
+      const { data: lidos } = ids.length ? await admin.from("meta_conjuntos").select("adset_id, effective_status").eq("organizacao_id", orgId).in("adset_id", ids) : { data: [] };
+      const fora = new Set((lidos ?? []).filter((l) => ["DELETED", "ARCHIVED"].includes(String(l.effective_status))).map((l) => l.adset_id));
+      publicosAtuais = [...new Set(conjuntos.filter((j) => !j.meta_adset_id || !fora.has(j.meta_adset_id)).map((j) => j.publico_id).filter((x): x is string => !!x))];
+    }
+    const rascunho = rascunhoDaCopia(origem.rascunho as Record<string, unknown>, new Date(), org?.fuso ?? "America/Sao_Paulo", publicosAtuais);
+    const { data: nova, error } = await supabase
+      .from("campanhas_assistente")
+      .insert({ organizacao_id: orgId, nome: nomeDaEdicao(origem.nome, (nomes ?? []).map((n) => n.nome)), criado_por: usuario.id, rascunho })
+      .select("id")
+      .single();
+    if (error || !nova) return { erro: error?.message ?? "Não foi possível criar a cópia." };
+    novoId = nova.id;
+
+    const mesmaConta = !!origem.account_id && origem.account_id === config?.account_id;
+    const copiados: string[] = [];
+    const usados = new Set<string>();
+    try {
+      for (const [i, c] of criativosParaCopiar(criativos ?? []).entries()) {
+        const base = String(c.arquivo_path).split("/").pop() ?? `arquivo-${i}`;
+        const destino = `${orgId}/${novoId}/${usados.has(base) ? `${i}-${base}` : base}`;
+        usados.add(base);
+        const { error: e1 } = await admin.storage.from(BUCKET_UPLOADS).copy(c.arquivo_path, destino);
+        if (e1) throw new Error(`Não consegui copiar o arquivo de “${c.nome}”: ${e1.message}`);
+        copiados.push(destino);
+        const midiaPronta = mesmaConta && (c.tipo === "video" ? !!(c.meta_video_id && c.meta_thumb_url) : !!c.meta_image_hash);
+        const { error: e2 } = await admin.from("criativos_assistente").insert({
+          organizacao_id: orgId,
+          campanha_id: novoId,
+          ordem: i,
+          nome: c.nome,
+          tipo: c.tipo,
+          arquivo_path: destino,
+          arquivo_nome: c.arquivo_nome,
+          mime: c.mime,
+          tamanho: c.tamanho,
+          texto: c.texto,
+          titulo: c.titulo,
+          chamada: c.chamada,
+          url_destino: c.url_destino,
+          status: midiaPronta ? "processado" : "pendente",
+          meta_video_id: midiaPronta ? c.meta_video_id : null,
+          meta_image_hash: midiaPronta ? c.meta_image_hash : null,
+          meta_thumb_url: midiaPronta ? c.meta_thumb_url : null,
+        });
+        if (e2) throw new Error(e2.message);
+      }
+    } catch (e) {
+      // Sem cópia pela metade: desfaz o rascunho e os arquivos já copiados.
+      await admin.from("campanhas_assistente").delete().eq("id", novoId);
+      if (copiados.length) await admin.storage.from(BUCKET_UPLOADS).remove(copiados);
+      return { erro: mensagem(e) };
+    }
+    await supabase.rpc("registrar_auditoria", { p_org: orgId, p_acao: "campanha.duplicada", p_detalhes: { origem: id, copia: novoId, por: usuario.id } });
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+  redirect(rotaOrg(slug, `/campanhas/${novoId}`));
 }
 
 // ───────────────────────────── Criativos ─────────────────────────────

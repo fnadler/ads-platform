@@ -700,6 +700,12 @@ export async function trocarPublico(_: Resultado, dados: FormData): Promise<Resu
     for (const lista of [comNomes.custom_audiences, comNomes.excluded_custom_audiences]) for (const x of lista ?? []) x.name = nomes.get(x.id) ?? x.id;
     await ctx.admin.from("meta_conjuntos").update({ publico: resumirPublico(comNomes) }).eq("organizacao_id", ctx.orgId).eq("adset_id", alvo);
     await ctx.admin.from("conjuntos_assistente").update({ publico_id: publico?.id ?? null }).eq("id", montado.id);
+    // Com um conjunto só, o rascunho acompanha (é dele que sai a cópia ao duplicar).
+    if (montados.length === 1)
+      await ctx.admin
+        .from("campanhas_assistente")
+        .update({ rascunho: { ...((ctx.montada.rascunho ?? {}) as Record<string, unknown>), publicos: publico ? [publico.id] : [], excluir: excluirIds }, atualizado_em: new Date().toISOString() })
+        .eq("id", ctx.montada.id);
     await auditar(ctx, "conjunto.publico_trocado", { conjunto: alvo, publico: publico?.id ?? "rapido", excluir: excluirIds });
     await refletir(ctx.admin, ctx.orgId, ctx.campanha.account_id);
     return {

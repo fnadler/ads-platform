@@ -34,6 +34,25 @@ function rotuloOtimizacao(c: EstruturaConjunto) {
   return c.otimizacao ? (OTIMIZACAO[c.otimizacao] ?? c.otimizacao) : "—";
 }
 
+/** Motivo da reprovação (ou do problema de entrega), como a Meta escreveu, e o caminho para corrigir. */
+function MotivosRevisao({ motivos, reprovado, montada }: { motivos: string[]; reprovado: boolean; montada: boolean }) {
+  return (
+    <div className="order-last w-full rounded-lg border border-err-line bg-err-soft px-3.5 py-2.5 text-sm">
+      <div className="font-[550] text-err">{reprovado ? "Por que a Meta reprovou" : "O que a Meta apontou"}</div>
+      <ul className="mt-1 flex list-disc flex-col gap-0.5 pl-5 text-ink">
+        {motivos.map((m) => (
+          <li key={m} className="[overflow-wrap:anywhere]">{m}</li>
+        ))}
+      </ul>
+      <p className="mt-1.5 text-ink-2">
+        {montada
+          ? "Para corrigir, use “Editar texto” no anúncio, em “2. Criativos”: a versão nova passa por nova análise e esta é pausada quando ela for ao ar."
+          : "Corrija o anúncio (texto, imagem ou página de destino) e ele volta para análise. Se achar que a Meta errou, peça nova análise na Central de Qualidade da Conta."}
+      </p>
+    </div>
+  );
+}
+
 function situacao(status: string | null, fim: string | null): { rotulo: string; tom: Tom } {
   if (status === "ACTIVE" && fim && Date.parse(fim) < Date.now()) return { rotulo: "Concluído", tom: "info" };
   const rotulo = ROTULO_VEICULACAO[status ?? ""] ?? status ?? "—";
@@ -114,7 +133,7 @@ export async function CartaoEstrutura({
       .eq("organizacao_id", org.id)
       .eq("campaign_id", metaCampaignId)
       .order("nome"),
-    supabase.from("meta_anuncios").select("ad_id, nome, adset_id, adset_name, account_id, status").eq("organizacao_id", org.id).eq("campaign_id", metaCampaignId).order("nome"),
+    supabase.from("meta_anuncios").select("ad_id, nome, adset_id, adset_name, account_id, status, motivos_revisao").eq("organizacao_id", org.id).eq("campaign_id", metaCampaignId).order("nome"),
     supabase.from("meta_campanha_dia").select("gasto").eq("organizacao_id", org.id).eq("campaign_id", metaCampaignId),
     supabase.from("meta_anuncio_dia").select("adset_id, gasto").eq("organizacao_id", org.id).eq("campaign_id", metaCampaignId),
     supabase.from("config_publicacao").select("teto_verba_diaria").eq("organizacao_id", org.id).maybeSingle(),
@@ -345,6 +364,7 @@ export async function CartaoEstrutura({
                           <span className="font-medium text-ink [overflow-wrap:anywhere]">{a.nome ?? a.ad_id}</span>
                           <Etiqueta tom={sa.tom}>{sa.rotulo}</Etiqueta>
                         </div>
+                        {!removido(a.status) && !!a.motivos_revisao?.length && <MotivosRevisao motivos={a.motivos_revisao} reprovado={a.status === "DISAPPROVED"} montada={!!montada} />}
                         {agir && !removido(a.status) && (
                           <div className="flex flex-wrap gap-2">
                             {podeReativar(a.status) ? (

@@ -251,6 +251,30 @@ interface AnuncioBruto {
   campaign?: { name?: string; stop_time?: string };
   adset?: { name?: string; end_time?: string };
   creative?: CriativoBruto;
+  ad_review_feedback?: RevisaoBruta;
+  issues_info?: Array<{ error_summary?: string; error_message?: string }>;
+}
+
+type RevisaoBruta = { global?: Record<string, string>; placement_specific?: Record<string, Record<string, string>> };
+
+const POSICIONAMENTO: Record<string, string> = { facebook: "Facebook", instagram: "Instagram", messenger: "Messenger", audience_network: "Audience Network", threads: "Threads", whatsapp: "WhatsApp" };
+
+/**
+ * Por que a Meta reprovou (ou limitou) o anúncio, em frases: a análise da política (ad_review_feedback, geral e por
+ * posicionamento) e os problemas de entrega (issues_info). Sem repetição.
+ */
+export function motivosDaRevisao(revisao?: RevisaoBruta | null, problemas?: Array<{ error_summary?: string; error_message?: string }> | null): string[] {
+  const frase = (titulo: string, texto: string) => (texto && texto.trim() !== titulo.trim() ? `${titulo}: ${texto.trim()}` : titulo.trim());
+  const motivos = [
+    ...Object.entries(revisao?.global ?? {}).map(([t, x]) => frase(t, x)),
+    ...Object.entries(revisao?.placement_specific ?? {}).flatMap(([lugar, itens]) =>
+      Object.entries(itens ?? {}).map(([t, x]) => `${frase(t, x)} (${POSICIONAMENTO[lugar] ?? lugar})`),
+    ),
+    ...(problemas ?? []).map((p) => frase(p.error_summary ?? "", p.error_message ?? "")),
+  ]
+    .map((m) => m.slice(0, 600))
+    .filter((m) => m.length > 0);
+  return [...new Set(motivos)];
 }
 
 export interface AnuncioMeta {
@@ -269,10 +293,12 @@ export interface AnuncioMeta {
   chamada: string | null;
   imagem_url: string | null;
   imagem_original: boolean;
+  /** Motivos da reprovação ou dos problemas de entrega, como a Meta escreve. */
+  motivos: string[];
 }
 
 const CAMPOS_ANUNCIO_DIM =
-  "id,name,effective_status,campaign_id,adset_id,campaign{name,stop_time},adset{name,end_time}," +
+  "id,name,effective_status,campaign_id,adset_id,campaign{name,stop_time},adset{name,end_time},ad_review_feedback,issues_info," +
   "creative{id,thumbnail_url,image_hash,link_url,url_tags,title,body,call_to_action_type," +
   "object_story_spec{link_data{link,message,name,call_to_action{type}},video_data{message,title,call_to_action{type,value{link}}}}," +
   "asset_feed_spec{images,bodies,titles,link_urls{website_url,url_tags}}}";
@@ -336,6 +362,7 @@ export async function buscarAnunciosMeta(token: string, accountId: string, adIds
       chamada: c?.call_to_action_type ?? c?.object_story_spec?.link_data?.call_to_action?.type ?? c?.object_story_spec?.video_data?.call_to_action?.type ?? null,
       imagem_url: original ?? c?.thumbnail_url ?? null,
       imagem_original: !!original,
+      motivos: motivosDaRevisao(a.ad_review_feedback, a.issues_info),
     };
   });
 }

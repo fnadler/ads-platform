@@ -11,6 +11,7 @@ import { situacaoPelosAnuncios, veiculacaoPelosAnuncios } from "@/lib/campanhas/
 import { dataHora, moeda } from "@/lib/formato";
 import {
   ativarCampanha,
+  duplicarCampanha,
   copiarTextosParaTodos,
   enviarParaMeta,
   excluirRascunho,
@@ -153,6 +154,12 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
         acoes={
           <div className="flex flex-wrap items-center gap-3">
             <Etiqueta tom={situacao.tom}>{situacao.rotulo}</Etiqueta>
+            {gestor && (
+              <Formulario acao={duplicarCampanha} rotulo="Duplicar" variante="secundario" className="contents" confirmar="Criar um rascunho novo a partir desta campanha (mesma verba, evento, públicos e anúncios)?">
+                {hidden}
+                <input type="hidden" name="slug" value={slug} />
+              </Formulario>
+            )}
             {c.meta_campaign_id && (
               <BotaoLink variante="secundario" href={rotaDesempenho(slug, c.meta_campaign_id)}>
                 Ver desempenho

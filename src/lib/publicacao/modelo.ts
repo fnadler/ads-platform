@@ -215,6 +215,29 @@ export function nomeDaEdicao(nome: string, existentes: string[]) {
   }
 }
 
+// ───────────────────────────── Duplicar ─────────────────────────────
+
+/** Criativos que entram na cópia: a versão mais recente de cada anúncio (o que foi editado sai, fica a edição). */
+export function criativosParaCopiar<T extends { id: string; substitui_criativo_id?: string | null }>(criativos: T[]): T[] {
+  const substituidos = new Set(criativos.map((c) => c.substitui_criativo_id).filter(Boolean));
+  return criativos.filter((c) => !substituidos.has(c.id));
+}
+
+const dataLocal = (d: Date, fuso: string) => `${d.toLocaleDateString("sv-SE", { timeZone: fuso })}T${d.toLocaleTimeString("sv-SE", { timeZone: fuso, hour: "2-digit", minute: "2-digit" })}`;
+
+/**
+ * Rascunho da cópia: tudo igual, menos as datas que já passaram (início vai para amanhã 00:00; fim que não fica
+ * depois do início sai) e os públicos, que vêm dos conjuntos como estão hoje (podem ter sido trocados depois).
+ */
+export function rascunhoDaCopia(rascunho: Record<string, unknown>, agora: Date, fuso: string, publicosAtuais?: string[]) {
+  const r: Record<string, unknown> = { ...rascunho };
+  const inicio = String(r.inicio ?? "");
+  if (!inicio || inicio <= dataLocal(agora, fuso)) r.inicio = `${new Date(agora.getTime() + 86_400_000).toLocaleDateString("sv-SE", { timeZone: fuso })}T00:00`;
+  if (r.fim && String(r.fim) <= String(r.inicio)) r.fim = "";
+  if (publicosAtuais) r.publicos = publicosAtuais;
+  return r;
+}
+
 // ───────────────────────────── Objetos da Meta ─────────────────────────────
 
 /** Orçamento na Meta (diário ou total), na menor unidade da moeda. */

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { avaliarParametros } from "@/lib/rastreio/regras";
 import type { Publico } from "@/lib/publicos/modelo";
-import { horarioComFuso, menorUnidade, nomeConjunto, nomeDaEdicao, payloadAnuncio, payloadCampanha, payloadConjunto, payloadCriativo, planoConjuntos, validarRascunho, type ConfigPublicacao, type CriativoRascunho } from "./modelo";
+import { criativosParaCopiar, horarioComFuso, menorUnidade, nomeConjunto, nomeDaEdicao, payloadAnuncio, payloadCampanha, payloadConjunto, payloadCriativo, planoConjuntos, rascunhoDaCopia, validarRascunho, type ConfigPublicacao, type CriativoRascunho } from "./modelo";
 
 const config: ConfigPublicacao = { account_id: "act_1", page_id: "111", instagram_user_id: "222", pixel_id: "333", teto_verba_diaria: 100 };
 const bruto = {
@@ -178,5 +178,19 @@ describe("nomeDaEdicao", () => {
   it("acrescenta ou sobe a versão, sem repetir nome existente", () => {
     expect(nomeDaEdicao("V1 | Reel gaveta", [])).toBe("V1 | Reel gaveta v2");
     expect(nomeDaEdicao("V1 | Reel gaveta v2", ["V1 | Reel gaveta v3"])).toBe("V1 | Reel gaveta v4");
+  });
+});
+
+describe("duplicar", () => {
+  it("leva a versão mais recente de cada anúncio", () => {
+    const lista = [{ id: "a" }, { id: "b" }, { id: "c", substitui_criativo_id: "a" }];
+    expect(criativosParaCopiar(lista).map((c) => c.id)).toEqual(["b", "c"]);
+  });
+  it("início que já passou vai para amanhã; fim antes do início sai; públicos atuais", () => {
+    const agora = new Date("2026-12-10T15:00:00Z");
+    const r = rascunhoDaCopia({ inicio: "2026-12-01T00:00", fim: "2026-12-10T23:59", evento: "COMPLETE_REGISTRATION", publicos: ["x"] }, agora, "America/Sao_Paulo", ["y"]);
+    expect(r).toMatchObject({ inicio: "2026-12-11T00:00", fim: "", evento: "COMPLETE_REGISTRATION", publicos: ["y"] });
+    const futuro = rascunhoDaCopia({ inicio: "2026-12-20T00:00", fim: "2026-12-31T23:59" }, agora, "America/Sao_Paulo");
+    expect(futuro).toMatchObject({ inicio: "2026-12-20T00:00", fim: "2026-12-31T23:59" });
   });
 });
