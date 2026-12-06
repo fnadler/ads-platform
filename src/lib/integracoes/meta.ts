@@ -339,3 +339,84 @@ export async function buscarAnunciosMeta(token: string, accountId: string, adIds
     };
   });
 }
+
+// ───────────────────────────── Estrutura (campanhas e conjuntos) ─────────────────────────────
+
+export interface CampanhaBruta {
+  id: string;
+  name?: string;
+  status?: string;
+  effective_status?: string;
+  objective?: string;
+  daily_budget?: string;
+  lifetime_budget?: string;
+  start_time?: string;
+  stop_time?: string;
+}
+
+export interface ConjuntoBruto {
+  id: string;
+  name?: string;
+  campaign_id?: string;
+  status?: string;
+  effective_status?: string;
+  daily_budget?: string;
+  lifetime_budget?: string;
+  start_time?: string;
+  end_time?: string;
+  optimization_goal?: string;
+  promoted_object?: { custom_event_type?: string };
+  targeting?: unknown;
+}
+
+const CAMPOS_CAMPANHA_DIM = "id,name,status,effective_status,objective,daily_budget,lifetime_budget,start_time,stop_time";
+const CAMPOS_CONJUNTO_DIM =
+  "id,name,campaign_id,status,effective_status,daily_budget,lifetime_budget,start_time,end_time,optimization_goal,promoted_object{custom_event_type},targeting";
+const CAMPANHAS_LISTADAS = ["ACTIVE", "PAUSED", "IN_PROCESS", "WITH_ISSUES"];
+const CONJUNTOS_LISTADOS = ["ACTIVE", "PAUSED", "CAMPAIGN_PAUSED", "IN_PROCESS", "WITH_ISSUES"];
+/** A Meta só devolve excluídos e arquivados quando o filtro pede por eles. */
+export const STATUS_REMOVIDOS = ["ARCHIVED", "DELETED"];
+
+const emLotes = <T,>(xs: T[], n = 50) => Array.from({ length: Math.ceil(xs.length / n) }, (_, i) => xs.slice(i * n, i * n + n));
+
+/** Os ids pedidos que a Meta tem como excluídos ou arquivados (o resto não volta). */
+async function removidos<T extends { id: string }>(token: string, caminho: string, campos: string, ids: string[]) {
+  const achados: T[] = [];
+  for (const lote of emLotes(ids))
+    achados.push(
+      ...(await todas<T>(token, caminho, {
+        fields: campos,
+        filtering: JSON.stringify([
+          { field: "id", operator: "IN", value: lote },
+          { field: "effective_status", operator: "IN", value: STATUS_REMOVIDOS },
+        ]),
+        limit: "100",
+      })),
+    );
+  return achados;
+}
+
+/**
+ * Campanhas e conjuntos da conta (fora excluídos e arquivados) e, entre os já conhecidos pela plataforma que
+ * não vieram, os que a Meta tem como excluídos ou arquivados — assim o que se apagou no Gerenciador aparece
+ * como apagado, e não como pausado para sempre.
+ */
+export async function buscarEstruturaMeta(token: string, accountId: string, conhecidos: { campanhas: string[]; conjuntos: string[] }) {
+  const listar = <T,>(edge: string, campos: string, status: string[]) =>
+    todas<T>(token, `${accountId}/${edge}`, { fields: campos, filtering: JSON.stringify([{ field: "effective_status", operator: "IN", value: status }]), limit: "100" });
+  const campanhas = await listar<CampanhaBruta>("campaigns", CAMPOS_CAMPANHA_DIM, CAMPANHAS_LISTADAS);
+  const conjuntos = await listar<ConjuntoBruto>("adsets", CAMPOS_CONJUNTO_DIM, CONJUNTOS_LISTADOS);
+  const vistasC = new Set(campanhas.map((c) => c.id));
+  const vistosJ = new Set(conjuntos.map((c) => c.id));
+  const faltamC = [...new Set(conhecidos.campanhas)].filter((id) => !vistasC.has(id));
+  const faltamJ = [...new Set(conhecidos.conjuntos)].filter((id) => !vistosJ.has(id));
+  if (faltamC.length) campanhas.push(...(await removidos<CampanhaBruta>(token, `${accountId}/campaigns`, CAMPOS_CAMPANHA_DIM, faltamC)));
+  if (faltamJ.length) conjuntos.push(...(await removidos<ConjuntoBruto>(token, `${accountId}/adsets`, CAMPOS_CONJUNTO_DIM, faltamJ)));
+  return { campanhas, conjuntos };
+}
+
+/** Situação dos anúncios conhecidos que sumiram da listagem: excluídos ou arquivados. */
+export async function buscarAnunciosRemovidos(token: string, accountId: string, adIds: string[]) {
+  const achados = await removidos<{ id: string; effective_status?: string }>(token, `${accountId}/ads`, "id,effective_status", adIds);
+  return new Map(achados.map((a) => [a.id, a.effective_status ?? "DELETED"]));
+}

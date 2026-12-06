@@ -1,0 +1,354 @@
+"use client";
+
+import { useActionState, useState, type ReactNode } from "react";
+import type { Resultado } from "@/components/Formulario";
+import { Modal } from "@/components/Modal";
+import { Aviso, Botao, Campo } from "@/components/ui";
+import { planoTransferencia, restantePorDia, type Orcamento, type TipoVerba } from "@/lib/campanhas/gestao";
+import { mudarFim, mudarSituacao, mudarVerba, renomear, transferirVerba } from "@/lib/campanhas/gestaoAcoes";
+import { moeda as formatarMoeda } from "@/lib/formato";
+
+// Ações de Gerenciar › Conjuntos e anúncios. Cada botão abre uma confirmação que diz o que vai acontecer na
+// Meta antes de mexer em qualquer coisa; o servidor confere tudo de novo (posse, teto, gasto) antes de escrever.
+
+export interface ContextoGestao {
+  orgId: string;
+  campanha: string;
+  moeda: string;
+  fuso: string;
+  teto: number;
+}
+
+type Objeto = "campanha" | "conjunto" | "anuncio";
+
+export type Pedido =
+  | { tipo: "situacao"; objeto: "conjunto" | "anuncio"; alvo: string; nome: string; acao: "pausar" | "reativar"; outrosNoAr: number }
+  | { tipo: "verba"; objeto: "campanha" | "conjunto"; alvo: string; nome: string; verba: { tipo: TipoVerba; valor: number; gasto: number; fim: string | null } }
+  | { tipo: "fim"; objeto: "campanha" | "conjunto"; alvo: string; nome: string; atual: string; conjuntos: number; total: { valor: number; gasto: number } | null }
+  | { tipo: "nome"; objeto: Objeto; alvo: string; nome: string }
+  | { tipo: "transferir"; origens: Orcamento[]; destinos: Orcamento[] };
+
+const TITULO: Record<Pedido["tipo"], string> = {
+  situacao: "Pausar ou reativar",
+  verba: "Mudar a verba",
+  fim: "Mudar a data de fim",
+  nome: "Trocar o nome",
+  transferir: "Passar verba para outra campanha",
+};
+
+const tituloDe = (p: Pedido) => (p.tipo === "situacao" ? (p.acao === "pausar" ? `Pausar ${p.objeto === "conjunto" ? "conjunto" : "anúncio"}` : `Reativar ${p.objeto === "conjunto" ? "conjunto" : "anúncio"}`) : TITULO[p.tipo]);
+
+export function BotaoGestao({ pedido, ctx, rotulo, variante = "secundario" }: { pedido: Pedido; ctx: ContextoGestao; rotulo: string; variante?: "peso" | "secundario" | "fantasma" | "perigo" }) {
+  const [aberto, setAberto] = useState(false);
+  const [vez, setVez] = useState(0);
+  const fechar = () => setAberto(false);
+  return (
+    <>
+      <Botao
+        type="button"
+        variante={variante}
+        className="px-3"
+        onClick={() => {
+          setVez((v) => v + 1);
+          setAberto(true);
+        }}
+      >
+        {rotulo}
+      </Botao>
+      <Modal aberto={aberto} aoFechar={fechar} titulo={tituloDe(pedido)}>
+        {pedido.tipo === "situacao" && <FormSituacao key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
+        {pedido.tipo === "verba" && <FormVerba key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
+        {pedido.tipo === "fim" && <FormFim key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
+        {pedido.tipo === "nome" && <FormNome key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
+        {pedido.tipo === "transferir" && <FormTransferir key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
+      </Modal>
+    </>
+  );
+}
+
+// ───────────────────────────── Peças comuns ─────────────────────────────
+
+function Escondidos({ ctx, objeto, alvo }: { ctx: ContextoGestao; objeto?: Objeto; alvo?: string }) {
+  return (
+    <>
+      <input type="hidden" name="organizacao_id" value={ctx.orgId} />
+      <input type="hidden" name="campanha" value={ctx.campanha} />
+      {objeto && <input type="hidden" name="objeto" value={objeto} />}
+      {alvo && <input type="hidden" name="alvo" value={alvo} />}
+    </>
+  );
+}
+
+function Passos({ itens }: { itens: ReactNode[] }) {
+  return (
+    <div className="flex flex-col gap-2 rounded-md bg-surface-2 p-4">
+      <span className="sobrancelha">O que vai acontecer</span>
+      <ol className="flex list-decimal flex-col gap-1.5 pl-5 text-sm text-ink">
+        {itens.map((t, i) => (
+          <li key={i}>{t}</li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+function Rodape({ estado, enviando, rotulo, variante = "peso", desabilitado, fechar }: { estado: Resultado; enviando: boolean; rotulo: string; variante?: "peso" | "perigo"; desabilitado?: boolean; fechar: () => void }) {
+  return (
+    <>
+      {estado?.erro && <Aviso tom="erro">{estado.erro}</Aviso>}
+      <div className="flex flex-wrap gap-2">
+        <Botao type="submit" variante={variante} disabled={enviando || desabilitado}>
+          {enviando ? "Enviando à Meta…" : rotulo}
+        </Botao>
+        <Botao type="button" variante="fantasma" onClick={fechar}>
+          Cancelar
+        </Botao>
+      </div>
+    </>
+  );
+}
+
+function Feito({ estado, fechar }: { estado: Resultado; fechar: () => void }) {
+  return (
+    <div className="flex flex-col gap-3">
+      <Aviso tom="ok">{estado?.mensagem}</Aviso>
+      <p className="text-xs text-ink-3">A plataforma relê a Meta em cerca de 2 minutos para confirmar a situação de cada item.</p>
+      <div>
+        <Botao type="button" variante="secundario" onClick={fechar}>
+          Fechar
+        </Botao>
+      </div>
+    </div>
+  );
+}
+
+const lerValor = (s: string) => {
+  const limpo = s.trim().replace(/[^\d.,]/g, "");
+  return Number(limpo.includes(",") ? limpo.replace(/\./g, "").replace(",", ".") : limpo) || 0;
+};
+
+function CampoValor({ rotulo, name, valor, aoMudar }: { rotulo: string; name: string; valor: string; aoMudar: (v: string) => void }) {
+  return (
+    <label className="flex flex-col gap-1.5 text-sm">
+      <span className="font-[550] text-ink">{rotulo}</span>
+      <div className="flex items-center gap-2">
+        <span className="text-ink-2">R$</span>
+        <input
+          name={name}
+          inputMode="decimal"
+          value={valor}
+          onChange={(e) => aoMudar(e.target.value)}
+          className="min-h-11 w-36 rounded-md border border-line-strong bg-surface px-3 text-base tabular-nums text-ink outline-none focus:border-accent"
+        />
+      </div>
+    </label>
+  );
+}
+
+// ───────────────────────────── Pausar / reativar ─────────────────────────────
+
+function FormSituacao({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "situacao" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const [estado, enviar, enviando] = useActionState(mudarSituacao, null);
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  const pausar = p.acao === "pausar";
+  const itens: ReactNode[] =
+    p.objeto === "conjunto"
+      ? pausar
+        ? [
+            <>“{p.nome}” para de veicular em alguns minutos, com todos os anúncios dele.</>,
+            p.outrosNoAr ? `Os outros conjuntos da campanha continuam no ar.` : "É o único conjunto no ar: a campanha para de gastar até você reativar.",
+            "Pausar e reativar faz a Meta recomeçar o aprendizado do conjunto. Se o motivo é verba, reduzir a verba costuma ser melhor.",
+          ]
+        : [<>“{p.nome}” volta a veicular os anúncios ativos dele em alguns minutos.</>, "Os primeiros dias depois da volta costumam custar mais, enquanto a Meta reaprende."]
+      : pausar
+        ? [
+            <>“{p.nome}” para de aparecer em alguns minutos.</>,
+            p.outrosNoAr
+              ? `${p.outrosNoAr === 1 ? "O outro anúncio do conjunto continua" : `Os outros ${p.outrosNoAr} anúncios do conjunto continuam`} no ar e ficam com a verba dele.`
+              : "É o único anúncio no ar deste conjunto: o conjunto para de gastar até você reativar.",
+          ]
+        : [<>“{p.nome}” volta a disputar a verba com os outros anúncios do conjunto. A Meta pode analisá-lo de novo antes.</>];
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} objeto={p.objeto} alvo={p.alvo} />
+      <input type="hidden" name="acao" value={p.acao} />
+      <Passos itens={itens} />
+      <Rodape estado={estado} enviando={enviando} rotulo={pausar ? "Pausar" : "Reativar"} variante={pausar ? "perigo" : "peso"} fechar={fechar} />
+    </form>
+  );
+}
+
+// ───────────────────────────── Verba ─────────────────────────────
+
+function FormVerba({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "verba" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const [estado, enviar, enviando] = useActionState(mudarVerba, null);
+  const [valor, setValor] = useState(String(p.verba.valor).replace(".", ","));
+  const [agora] = useState(() => new Date());
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  const f = (v: number) => formatarMoeda(v, ctx.moeda);
+  const novo = lerValor(valor);
+  const variacao = p.verba.valor ? novo / p.verba.valor - 1 : 0;
+  const total = p.verba.tipo === "total";
+  const fim = p.verba.fim ? new Date(p.verba.fim) : null;
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} objeto={p.objeto} alvo={p.alvo} />
+      <dl className="grid grid-cols-2 gap-3 rounded-md bg-surface-2 p-4 text-sm">
+        <div>
+          <dt className="text-xs text-ink-3">{total ? "Orçamento total" : "Verba por dia"}</dt>
+          <dd className="font-[600] tabular-nums text-ink">{f(p.verba.valor)}</dd>
+        </div>
+        <div>
+          <dt className="text-xs text-ink-3">Já gasto</dt>
+          <dd className="font-[600] tabular-nums text-ink">{f(p.verba.gasto)}</dd>
+        </div>
+        {total && fim && (
+          <div className="col-span-2">
+            <dt className="text-xs text-ink-3">Termina em</dt>
+            <dd className="text-ink">{fim.toLocaleString("pt-BR", { timeZone: ctx.fuso, dateStyle: "short", timeStyle: "short" })}</dd>
+          </div>
+        )}
+        {ctx.teto > 0 && (
+          <div className="col-span-2">
+            <dt className="text-xs text-ink-3">Teto da organização</dt>
+            <dd className="tabular-nums text-ink">{f(ctx.teto)} por dia</dd>
+          </div>
+        )}
+      </dl>
+      <CampoValor rotulo={total ? "Novo orçamento total" : "Nova verba por dia"} name="verba" valor={valor} aoMudar={setValor} />
+      {total && fim && novo > p.verba.gasto && fim > agora && (
+        <p className="text-sm text-ink-2">
+          Daqui até o fim, a Meta passa a ter cerca de <strong className="text-ink">{f(restantePorDia(novo, p.verba.gasto, fim, agora))} por dia</strong> para gastar.
+        </p>
+      )}
+      {Math.abs(variacao) > 0.2 && <Aviso tom="alerta">Uma mudança de mais de 20% na verba pode fazer a Meta recomeçar o aprendizado por alguns dias. Se puder, mude aos poucos.</Aviso>}
+      <Passos itens={[<>A verba de “{p.nome}” passa de {f(p.verba.valor)} para {f(novo)}{total ? " no total" : " por dia"}, na hora.</>, "Os conjuntos e anúncios continuam como estão."]} />
+      <Rodape estado={estado} enviando={enviando} rotulo="Salvar nova verba" desabilitado={!(novo > 0) || novo === p.verba.valor} fechar={fechar} />
+    </form>
+  );
+}
+
+// ───────────────────────────── Data de fim ─────────────────────────────
+
+function FormFim({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "fim" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const [estado, enviar, enviando] = useActionState(mudarFim, null);
+  const [fim, setFim] = useState(p.atual);
+  const [agora] = useState(() => new Date());
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  // Prévia no relógio do navegador (a organização e quem usa costumam estar no mesmo fuso); o servidor usa o da organização.
+  const novo = fim ? new Date(fim) : null;
+  const porDia = p.total && novo && novo > agora ? restantePorDia(p.total.valor, p.total.gasto, novo, agora) : null;
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} objeto={p.objeto} alvo={p.alvo} />
+      <Campo rotulo="Termina em" name="fim" type="datetime-local" value={fim} onChange={(e) => setFim(e.target.value)} required ajuda={`Horário de ${ctx.fuso}.`} />
+      {porDia !== null && p.total && (
+        <p className="text-sm text-ink-2">
+          O que falta gastar ({formatarMoeda(Math.max(p.total.valor - p.total.gasto, 0), ctx.moeda)}) passa a se espalhar até a nova data: cerca de{" "}
+          <strong className="text-ink">{formatarMoeda(porDia, ctx.moeda)} por dia</strong>.
+        </p>
+      )}
+      <Passos
+        itens={[
+          p.objeto === "campanha"
+            ? `${p.conjuntos === 1 ? "O conjunto da campanha passa" : `Os ${p.conjuntos} conjuntos da campanha passam`} a terminar na nova data.`
+            : <>“{p.nome}” passa a terminar na nova data.</>,
+          p.total ? "O orçamento total não muda: muda só até quando ele é gasto." : "A verba por dia não muda: a campanha roda até a nova data.",
+        ]}
+      />
+      <Rodape estado={estado} enviando={enviando} rotulo="Salvar data de fim" desabilitado={!fim || fim === p.atual} fechar={fechar} />
+    </form>
+  );
+}
+
+// ───────────────────────────── Nome ─────────────────────────────
+
+function FormNome({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "nome" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const [estado, enviar, enviando] = useActionState(renomear, null);
+  const [nome, setNome] = useState(p.nome);
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} objeto={p.objeto} alvo={p.alvo} />
+      <Campo rotulo="Novo nome" name="nome" value={nome} onChange={(e) => setNome(e.target.value)} required maxLength={200} />
+      {p.objeto === "anuncio" && <p className="text-sm text-ink-2">O nome do anúncio é o que aparece no Desempenho: use o gancho dele (ex.: “V1 | Reel gaveta”). Quem vê o anúncio não vê o nome.</p>}
+      <Rodape estado={estado} enviando={enviando} rotulo="Salvar nome" desabilitado={nome.trim().length < 2 || nome.trim() === p.nome} fechar={fechar} />
+    </form>
+  );
+}
+
+// ───────────────────────────── Passar verba ─────────────────────────────
+
+const chave = (o: Orcamento) => `${o.objeto}:${o.id}`;
+
+function FormTransferir({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "transferir" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const [estado, enviar, enviando] = useActionState(transferirVerba, null);
+  const [origemChave, setOrigem] = useState(p.origens[0] ? chave(p.origens[0]) : "");
+  const origem = p.origens.find((o) => chave(o) === origemChave) ?? null;
+  const destinos = p.destinos.filter((d) => d.tipo === origem?.tipo);
+  const [destinoChave, setDestino] = useState("");
+  const destino = destinos.find((d) => chave(d) === destinoChave) ?? null;
+  const [valor, setValor] = useState("");
+  const [agora] = useState(() => new Date());
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  const f = (v: number) => formatarMoeda(v, ctx.moeda);
+  const v = lerValor(valor);
+  const plano = origem && destino && v > 0 ? planoTransferencia(origem, destino, v, ctx.teto, ctx.moeda, agora) : null;
+  const sufixo = origem?.tipo === "diario" ? " por dia" : " no total";
+  const classeSelecao = "min-h-11 w-full rounded-md border border-line-strong bg-surface px-3 text-sm text-ink outline-none focus:border-accent";
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} />
+      <p className="text-sm text-ink-2">Tira verba desta campanha e põe em outra, sem mudar o gasto total. Os dois orçamentos precisam ser do mesmo tipo (diário com diário, total com total).</p>
+      <label className="flex flex-col gap-1.5 text-sm">
+        <span className="font-[550] text-ink">Sai de</span>
+        <select name="origem" value={origemChave} onChange={(e) => {
+            setOrigem(e.target.value);
+            setDestino("");
+          }} className={classeSelecao}>
+          {p.origens.map((o) => (
+            <option key={chave(o)} value={chave(o)}>
+              {o.nome} ({f(o.valor)}
+              {o.tipo === "diario" ? "/dia" : " total"})
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="flex flex-col gap-1.5 text-sm">
+        <span className="font-[550] text-ink">Vai para</span>
+        {destinos.length ? (
+          <select name="destino" value={destinoChave} onChange={(e) => setDestino(e.target.value)} className={classeSelecao} required>
+            <option value="">Escolha a campanha</option>
+            {destinos.map((d) => (
+              <option key={chave(d)} value={chave(d)}>
+                {d.nome} ({f(d.valor)}
+                {d.tipo === "diario" ? "/dia" : " total"})
+              </option>
+            ))}
+          </select>
+        ) : (
+          <span className="text-ink-2">Nenhuma outra campanha no ar com orçamento {origem?.tipo === "total" ? "total" : "diário"}.</span>
+        )}
+      </label>
+      {destino && <input type="hidden" name="destino_campanha" value={destino.campaignId} />}
+      <CampoValor rotulo={`Quanto passar${origem?.tipo === "diario" ? " (por dia)" : ""}`} name="valor" valor={valor} aoMudar={setValor} />
+      {plano && "erro" in plano && <Aviso tom="alerta">{plano.erro}</Aviso>}
+      {plano && !("erro" in plano) && origem && destino && (
+        <Passos
+          itens={[
+            <>
+              “{origem.nome}” passa de {f(origem.valor)} para {f(plano.origem)}
+              {sufixo}.
+            </>,
+            <>
+              “{destino.nome}” passa de {f(destino.valor)} para {f(plano.destino)}
+              {sufixo}.
+            </>,
+            "Se a Meta recusar a verba nova do destino, a origem volta ao que era.",
+          ]}
+        />
+      )}
+      <Rodape estado={estado} enviando={enviando} rotulo="Passar verba" desabilitado={!plano || "erro" in plano} fechar={fechar} />
+    </form>
+  );
+}

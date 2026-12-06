@@ -12,7 +12,7 @@ import { dataHora } from "@/lib/formato";
 const EXPLICACAO: Record<Veiculacao, string> = {
   ligada: "A campanha está ligada. Pausar para o gasto em alguns minutos; conjuntos e anúncios ficam como estão, e dá para reativar depois.",
   pausada: "A campanha está pausada e não gasta. Reativar volta a veicular os conjuntos e anúncios que estavam no ar antes da pausa.",
-  parada: "A campanha está ligada, mas todos os conjuntos ou anúncios foram pausados um a um. Para voltar a veicular, reative os anúncios no Gerenciador de Anúncios.",
+  parada: "A campanha está ligada, mas todos os conjuntos ou anúncios foram pausados um a um. Para voltar a veicular, reative o que quiser em Conjuntos e anúncios, abaixo.",
   encerrada: "A campanha terminou ou foi arquivada. Não há o que pausar ou reativar.",
 };
 

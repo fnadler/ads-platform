@@ -46,3 +46,11 @@ describe("statusDepoisDe", () => {
     expect(veiculacaoPelosAnuncios(pausados.map((s) => statusDepoisDe("reativar", s)))).toBe("ligada");
   });
 });
+
+describe("situacaoPelosAnuncios: excluída e arquivada", () => {
+  it("todos os anúncios excluídos: Excluída; com arquivados: Arquivada", () => {
+    expect(situacaoPelosAnuncios(["DELETED", "DELETED"]).rotulo).toBe("Excluída");
+    expect(situacaoPelosAnuncios(["DELETED", "ARCHIVED"]).rotulo).toBe("Arquivada");
+    expect(situacaoPelosAnuncios(["DELETED", "PAUSED"]).rotulo).toBe("Pausada");
+  });
+});

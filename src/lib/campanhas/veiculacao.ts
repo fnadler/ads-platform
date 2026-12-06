@@ -32,6 +32,9 @@ export function situacaoPelosAnuncios(status: Array<string | null>): { rotulo: s
   if (tem(status, EM_ANALISE)) return { rotulo: "Em análise", tom: "alerta" };
   if (tem(status, COM_PROBLEMA)) return { rotulo: "Com problemas", tom: "erro" };
   if (tem(status, ["CAMPAIGN_PAUSED", ...PAUSADA_NOS_ITENS])) return { rotulo: "Pausada", tom: "info" };
+  // Excluída ou arquivada no Gerenciador (a leitura marca os anúncios de quem saiu da Meta).
+  if (status.length && status.every((s) => s === "DELETED")) return { rotulo: "Excluída", tom: "info" };
+  if (status.length && status.every((s) => s === "DELETED" || s === "ARCHIVED")) return { rotulo: "Arquivada", tom: "info" };
   return { rotulo: "Encerrada", tom: "info" };
 }
 

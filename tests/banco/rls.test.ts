@@ -32,6 +32,8 @@ beforeAll(async () => {
     );
     await db.query("insert into public.leads (organizacao_id, id_externo, criado_em, utm_ad_id) values ($1, 'lead-1', now(), '120200000001')", [org]);
     await db.query("insert into public.meta_campanha_dia (organizacao_id, account_id, campaign_id, dia, gasto) values ($1, 'act_1', '1201', current_date, 10)", [org]);
+    await db.query("insert into public.meta_campanhas (organizacao_id, account_id, campaign_id, nome) values ($1, 'act_1', '1201', 'C')", [org]);
+    await db.query("insert into public.meta_conjuntos (organizacao_id, account_id, adset_id, campaign_id, nome) values ($1, 'act_1', '1301', '1201', 'J')", [org]);
   }
 });
 
@@ -67,7 +69,7 @@ describe("organizações", () => {
 
 describe("isolamento dos dados", () => {
   it("leads, Meta e conexões só da própria organização", async () => {
-    for (const tabela of ["leads", "meta_campanha_dia", "conexoes"]) {
+    for (const tabela of ["leads", "meta_campanha_dia", "meta_campanhas", "meta_conjuntos", "conexoes"]) {
       const r = await como(db, u.bia, () => db.query<{ organizacao_id: string }>(`select organizacao_id from public.${tabela}`));
       expect(r.rows.length, tabela).toBeGreaterThan(0);
       expect(r.rows.every((x) => x.organizacao_id === orgB), tabela).toBe(true);
@@ -82,6 +84,14 @@ describe("isolamento dos dados", () => {
   it("ninguém grava leads pela API (só o servidor)", async () => {
     await expect(
       como(db, u.ana, () => db.query("insert into public.leads (organizacao_id, id_externo, criado_em) values ($1, 'x', now())", [orgA])),
+    ).rejects.toThrow(/row-level security/);
+  });
+
+  it("a estrutura da Meta só o servidor grava (nem o dono muda verba pela API)", async () => {
+    const r = await como(db, u.ana, () => db.query("update public.meta_conjuntos set orcamento_diario = 999 where organizacao_id = $1", [orgA]));
+    expect(r.affectedRows).toBe(0);
+    await expect(
+      como(db, u.ana, () => db.query("insert into public.meta_campanhas (organizacao_id, account_id, campaign_id) values ($1, 'act_1', '9')", [orgA])),
     ).rejects.toThrow(/row-level security/);
   });
 

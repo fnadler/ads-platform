@@ -1,15 +1,28 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { conexaoComSegredo, type SegredoMeta } from "@/lib/conexoes/segredos";
-import { buscarAnunciosMeta, buscarInsightsMeta, type AcoesConfiguradas, type LinhaMeta, type NivelMeta } from "@/lib/integracoes/meta";
+import { resumirPublico } from "@/lib/campanhas/gestao";
+import {
+  buscarAnunciosMeta,
+  buscarAnunciosRemovidos,
+  buscarEstruturaMeta,
+  buscarInsightsMeta,
+  ErroLimiteMeta,
+  STATUS_REMOVIDOS,
+  type AcoesConfiguradas,
+  type LinhaMeta,
+  type NivelMeta,
+} from "@/lib/integracoes/meta";
 import type { ResultadoJob, Sincronizacao } from "@/lib/jobs/tipos";
+import { daMenorUnidade } from "@/lib/publicacao/modelo";
 
 // Sincronização de uma conta de anúncio da Meta (um job da fila). Porte da sincronização do footure-os,
 // por organização e retomável:
 // • carga: histórico desde contas_anuncio.sincronizar_desde, mês a mês, nível campanha e depois anúncio;
 // • incremental/manual: reescreve os últimos 7 dias (a Meta revisa conversões na janela de 7 dias);
-// • no fim de toda execução, a dimensão de anúncios (nome, status, parâmetros de URL, destinos, textos)
-//   e as imagens que faltam, baixadas para o Storage (as URLs da Meta expiram).
+// • no fim de toda execução, a dimensão de anúncios (nome, status, parâmetros de URL, destinos, textos),
+//   a estrutura (campanhas e conjuntos: situação, verba, datas, evento, público — inclusive o que foi
+//   excluído no Gerenciador) e as imagens que faltam, baixadas para o Storage (as URLs da Meta expiram).
 // A cada fatia o cursor é gravado; sem tempo, devolve "continuar" e o worker reenfileira.
 
 const DIAS_INCREMENTAL = 7;
@@ -98,6 +111,13 @@ export async function sincronizarAnuncios(admin: SupabaseClient, token: string, 
     })),
     "organizacao_id,account_id,ad_id",
   );
+  // A estrutura não derruba a leitura dos anúncios: sem ela, a tela Gerenciar só não mostra verba e datas.
+  try {
+    await sincronizarEstrutura(admin, token, org, conta, new Set(anuncios.map((a) => a.ad_id)));
+  } catch (e) {
+    if (e instanceof ErroLimiteMeta) throw e;
+    console.error("[meta estrutura]", org, conta, (e as Error).message);
+  }
 
   const limite = Date.now() - DIAS_NOVA_TENTATIVA_ORIGINAL * 86_400_000;
   const pendentes = anuncios
@@ -134,6 +154,95 @@ export async function sincronizarAnuncios(admin: SupabaseClient, token: string, 
   }
   // Completo quando todas as pendentes foram tentadas (as que falharam voltam na próxima sincronização).
   return { anuncios: anuncios.length, imagens, completo: tentadas === pendentes.length };
+}
+
+const removido = (s: string | null | undefined) => !!s && STATUS_REMOVIDOS.includes(s);
+
+/**
+ * Campanhas e conjuntos da conta, como a Meta tem agora. O que a plataforma já conhecia e sumiu da listagem é
+ * procurado entre os excluídos e arquivados; os anúncios que sumiram (ou cuja campanha ou conjunto foi
+ * excluído) passam a ter essa situação, em vez de ficarem com a última situação lida.
+ */
+export async function sincronizarEstrutura(admin: SupabaseClient, token: string, org: string, conta: string, anunciosVistos: Set<string>) {
+  const doOrg = <T,>(tabela: string, campos: string) => admin.from(tabela).select(campos).eq("organizacao_id", org).eq("account_id", conta).returns<T[]>();
+  const [{ data: contaRow }, { data: campanhasGuardadas }, { data: conjuntosGuardados }, { data: anunciosGuardados }] = await Promise.all([
+    admin.from("contas_anuncio").select("moeda").eq("organizacao_id", org).eq("account_id", conta).maybeSingle(),
+    doOrg<{ campaign_id: string; effective_status: string | null }>("meta_campanhas", "campaign_id, effective_status"),
+    doOrg<{ adset_id: string; effective_status: string | null }>("meta_conjuntos", "adset_id, effective_status"),
+    doOrg<{ ad_id: string; campaign_id: string | null; adset_id: string | null; status: string | null }>("meta_anuncios", "ad_id, campaign_id, adset_id, status"),
+  ]);
+  const moeda = (contaRow?.moeda as string | null) || "BRL";
+  const jaRemovidas = new Set((campanhasGuardadas ?? []).filter((c) => removido(c.effective_status)).map((c) => c.campaign_id));
+  const jaRemovidos = new Set((conjuntosGuardados ?? []).filter((c) => removido(c.effective_status)).map((c) => c.adset_id));
+  const anuncios = anunciosGuardados ?? [];
+  const conhecidos = {
+    campanhas: [...(campanhasGuardadas ?? []).map((c) => c.campaign_id), ...anuncios.map((a) => a.campaign_id)].filter((id): id is string => !!id && !jaRemovidas.has(id)),
+    conjuntos: [...(conjuntosGuardados ?? []).map((c) => c.adset_id), ...anuncios.map((a) => a.adset_id)].filter((id): id is string => !!id && !jaRemovidos.has(id)),
+  };
+  const { campanhas, conjuntos } = await buscarEstruturaMeta(token, conta, conhecidos);
+  const agora = new Date().toISOString();
+  const verba = (v: string | undefined) => daMenorUnidade(v, moeda);
+  await gravarEmLotes(
+    admin,
+    "meta_campanhas",
+    campanhas.map((c) => ({
+      organizacao_id: org,
+      account_id: conta,
+      campaign_id: c.id,
+      nome: c.name ?? null,
+      status: c.status ?? null,
+      effective_status: c.effective_status ?? null,
+      objetivo: c.objective ?? null,
+      orcamento_diario: verba(c.daily_budget),
+      orcamento_total: verba(c.lifetime_budget),
+      inicio: c.start_time ?? null,
+      fim: c.stop_time ?? null,
+      lido_em: agora,
+    })),
+    "organizacao_id,account_id,campaign_id",
+  );
+  await gravarEmLotes(
+    admin,
+    "meta_conjuntos",
+    conjuntos
+      .filter((c) => c.campaign_id)
+      .map((c) => ({
+        organizacao_id: org,
+        account_id: conta,
+        adset_id: c.id,
+        campaign_id: c.campaign_id,
+        nome: c.name ?? null,
+        status: c.status ?? null,
+        effective_status: c.effective_status ?? null,
+        orcamento_diario: verba(c.daily_budget),
+        orcamento_total: verba(c.lifetime_budget),
+        inicio: c.start_time ?? null,
+        fim: c.end_time ?? null,
+        otimizacao: c.optimization_goal ?? null,
+        evento: c.promoted_object?.custom_event_type ?? null,
+        publico: resumirPublico(c.targeting),
+        lido_em: agora,
+      })),
+    "organizacao_id,account_id,adset_id",
+  );
+
+  // Anúncios que sumiram da listagem: a situação do próprio anúncio (excluído ou arquivado) ou a da campanha
+  // ou do conjunto, quando foram eles que saíram.
+  const removidaC = new Map([...campanhas.filter((c) => removido(c.effective_status)).map((c) => [c.id, c.effective_status!] as const)]);
+  const removidoJ = new Map([...conjuntos.filter((c) => removido(c.effective_status)).map((c) => [c.id, c.effective_status!] as const)]);
+  for (const id of jaRemovidas) removidaC.set(id, (campanhasGuardadas ?? []).find((c) => c.campaign_id === id)!.effective_status!);
+  for (const id of jaRemovidos) removidoJ.set(id, (conjuntosGuardados ?? []).find((c) => c.adset_id === id)!.effective_status!);
+  const sumidos = anuncios.filter((a) => !anunciosVistos.has(a.ad_id) && !removido(a.status));
+  if (!sumidos.length) return;
+  const proprios = await buscarAnunciosRemovidos(
+    token,
+    conta,
+    sumidos.map((a) => a.ad_id),
+  );
+  for (const a of sumidos) {
+    const novo = proprios.get(a.ad_id) ?? (a.adset_id && removidoJ.get(a.adset_id)) ?? (a.campaign_id && removidaC.get(a.campaign_id)) ?? null;
+    if (novo) await admin.from("meta_anuncios").update({ status: novo, atualizado_em: agora }).eq("organizacao_id", org).eq("account_id", conta).eq("ad_id", a.ad_id);
+  }
 }
 
 export async function executarSincronizacaoMeta(admin: SupabaseClient, s: Sincronizacao, temTempo: () => boolean): Promise<ResultadoJob> {

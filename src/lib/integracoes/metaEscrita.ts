@@ -2,12 +2,11 @@ import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ErroLimiteMeta, ErroMeta } from "./meta";
 
-// Escrita na Marketing API (assistente de campanhas). Cria objetos novos e, nos que o próprio sistema
-// criou, ativa, pausa e muda a verba — quem chama confere antes que o objeto é da plataforma (está nas
-// tabelas do assistente). Fora dela, só pausar e reativar a campanha inteira (Gerenciar › Campanhas),
-// em campanha que a leitura da conta da organização trouxe. Nada de apagar. Toda chamada de
-// escrita é registrada em operacoes_meta (sem o token). Erros da Meta viram ErroMeta com a mensagem
-// para o usuário (error_user_title/error_user_msg) quando ela vem.
+// Escrita na Marketing API. Cria objetos novos (assistente de campanhas) e gerencia os que existem: pausar e
+// reativar campanha, conjunto e anúncio, verba, data de fim e nome (Gerenciar › campanha) — sempre em objeto
+// que a leitura da conta DA organização trouxe; quem chama confere isso antes. Toda chamada de escrita é
+// registrada em operacoes_meta (sem o token). Erros da Meta viram ErroMeta com a mensagem para o usuário
+// (error_user_title/error_user_msg) quando ela vem.
 
 const API = "https://graph.facebook.com";
 const versao = () => process.env.META_API_VERSION || "v26.0";

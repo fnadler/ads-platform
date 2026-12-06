@@ -107,6 +107,12 @@ export function horarioComFuso(local: string, fuso: string) {
 /** Valor na menor unidade da moeda (a Meta recebe orçamento em centavos para BRL, USD, EUR…). */
 const SEM_CENTAVOS = new Set(["JPY", "KRW", "CLP", "COP", "HUF", "ISK", "PYG", "TWD", "VND", "IDR"]);
 export const menorUnidade = (valor: number, moeda: string) => Math.round(SEM_CENTAVOS.has(moeda.toUpperCase()) ? valor : valor * 100);
+/** O inverso: o orçamento que a Meta devolve (menor unidade) na unidade da moeda. Sem valor positivo, null. */
+export const daMenorUnidade = (valor: unknown, moeda: string) => {
+  const n = Number(valor);
+  if (!(n > 0)) return null;
+  return SEM_CENTAVOS.has(moeda.toUpperCase()) ? n : n / 100;
+};
 
 /** Dias do período (fração conta) — só com data de fim. */
 export function diasDoPeriodo(r: Pick<Rascunho, "inicio" | "fim">, fuso: string) {

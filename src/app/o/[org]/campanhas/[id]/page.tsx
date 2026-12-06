@@ -15,6 +15,7 @@ import { CHAMADAS, EVENTOS, validarRascunho, type ConfigPublicacao, type Criativ
 import { TIPOS_PUBLICO, type Publico } from "@/lib/publicos/modelo";
 import { rotaDesempenho, rotaOrg } from "@/lib/rotas";
 import { SITUACAO_CAMPANHA } from "../situacao";
+import { CartaoEstrutura } from "../CartaoEstrutura";
 import { CartaoMetas } from "../CartaoMetas";
 import { CartaoVeiculacao } from "../CartaoVeiculacao";
 import { CampanhaExterna } from "./CampanhaExterna";
@@ -181,10 +182,27 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
             rotaBalanco={`${rotaDesempenho(slug, c.meta_campaign_id)}?aba=balanco`}
           />
         )}
+        {c.status === "ativa" && c.meta_campaign_id && (
+          <CartaoEstrutura
+            supabase={supabase}
+            org={org}
+            metaCampaignId={c.meta_campaign_id}
+            podeAgir={gestor}
+            publicacaoAtiva={publicacao?.status === "ativa"}
+            rotaConfiguracoes={rotaOrg(slug, "/configuracoes")}
+          />
+        )}
         {metas && c.meta_campaign_id && <CartaoMetas orgId={org.id} metaCampaignId={c.meta_campaign_id} metas={metas} funil={org.funil} moeda={org.moeda} />}
 
         {/* ── Rascunho ── */}
-        <Cartao titulo="1. Campanha" descricao="Objetivo Cadastros, destino site, atribuição 7 dias clique / 1 dia visualização e Parâmetros de URL: definidos pelo sistema.">
+        <Cartao
+          titulo={c.meta_adset_id ? "Como foi montada" : "1. Campanha"}
+          descricao={
+            c.meta_adset_id
+              ? "O que foi enviado à Meta na criação. Verba, datas e situação de agora estão em Conjuntos e anúncios."
+              : "Objetivo Cadastros, destino site, atribuição 7 dias clique / 1 dia visualização e Parâmetros de URL: definidos pelo sistema."
+          }
+        >
           {editavel ? (
             <Formulario acao={salvarRascunho} rotulo="Salvar" className="grid gap-3 sm:grid-cols-2">
               {hidden}

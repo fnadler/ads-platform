@@ -1,0 +1,427 @@
+"use server";
+
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { refresh } from "next/cache";
+import type { Resultado } from "@/components/Formulario";
+import { acessoOrganizacao } from "@/lib/auth/sessao";
+import { lerSegredo, type SegredoMeta } from "@/lib/conexoes/segredos";
+import { moeda as formatarMoeda } from "@/lib/formato";
+import { ClienteMetaEscrita } from "@/lib/integracoes/metaEscrita";
+import { horarioComFuso, menorUnidade } from "@/lib/publicacao/modelo";
+import { criarClienteAdmin } from "@/lib/supabase/admin";
+import { checarFim, checarVerba, planoTransferencia, removido, statusAnuncioDepois, type EstruturaConjunto, type Orcamento, type TipoVerba } from "./gestao";
+
+// Gestão da campanha pela plataforma (Gerenciar › campanha): pausar e reativar conjunto e anúncio, mudar verba,
+// data de fim e nome, e passar verba de uma campanha para outra. Vale para as duas origens (montada aqui ou
+// criada no Gerenciador), sempre em campanha que a leitura da conta DESTA organização trouxe — o objeto
+// pedido precisa estar na estrutura lida (meta_conjuntos, meta_anuncios) e pertencer à campanha. Só gestor,
+// sempre com confirmação na tela, teto de verba da organização, registro em operacoes_meta (o que foi enviado)
+// e na auditoria (quem fez). Depois de cada ação, a leitura local muda na hora e a conta é relida em 2 minutos.
+
+const mensagem = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** “1.250,50”, “1250,50” ou “1250.50” → 1250.5. */
+const numero = (v: FormDataEntryValue | null) => {
+  const s = String(v ?? "").trim().replace(/[^\d.,]/g, "");
+  return Number(s.includes(",") ? s.replace(/\./g, "").replace(",", ".") : s);
+};
+const somar = (linhas: Array<{ gasto: number | string }> | null) => (linhas ?? []).reduce((s, l) => s + Number(l.gasto), 0);
+type Admin = ReturnType<typeof criarClienteAdmin>;
+
+async function contexto(orgId: string, metaCampaignId: string) {
+  if (!/^\d+$/.test(metaCampaignId)) throw new Error("Campanha inválida.");
+  const { usuario, supabase } = await acessoOrganizacao(orgId, "gestor");
+  const admin = criarClienteAdmin();
+  const [{ data: campanha }, { data: conjuntos }, { data: anuncios }, { data: montada }, { data: conexao }, { data: config }, { data: org }] = await Promise.all([
+    admin.from("meta_campanhas").select("account_id, campaign_id, nome, effective_status, orcamento_total, fim").eq("organizacao_id", orgId).eq("campaign_id", metaCampaignId).maybeSingle(),
+    admin
+      .from("meta_conjuntos")
+      .select("adset_id, campaign_id, nome, status, effective_status, orcamento_diario, orcamento_total, inicio, fim, otimizacao, evento, publico")
+      .eq("organizacao_id", orgId)
+      .eq("campaign_id", metaCampaignId),
+    admin.from("meta_anuncios").select("ad_id, nome, adset_id, status").eq("organizacao_id", orgId).eq("campaign_id", metaCampaignId),
+    admin.from("campanhas_assistente").select("id, status, rascunho, meta_adset_id").eq("organizacao_id", orgId).eq("meta_campaign_id", metaCampaignId).maybeSingle(),
+    admin.from("conexoes").select("id, status").eq("organizacao_id", orgId).eq("tipo", "meta_publicacao").maybeSingle(),
+    admin.from("config_publicacao").select("teto_verba_diaria").eq("organizacao_id", orgId).maybeSingle(),
+    admin.from("organizacoes").select("moeda, fuso").eq("id", orgId).single(),
+  ]);
+  if (!campanha) throw new Error("A estrutura desta campanha ainda não foi lida da Meta. Peça uma nova leitura e tente de novo em alguns minutos.");
+  if (removido(campanha.effective_status)) throw new Error("Esta campanha foi excluída ou arquivada na Meta.");
+  // Montada aqui e ainda não ativada: a primeira ativação liga tudo de uma vez (outro fluxo, na montagem).
+  if (montada && montada.status !== "ativa") throw new Error("Esta campanha ainda não foi ativada. Ative pela montagem antes de gerenciar por aqui.");
+  if (!conexao || conexao.status !== "ativa") throw new Error("Falta a conexão de publicação na Meta, com permissão de edição (Configurações → Meta (publicação)).");
+  const segredo = await lerSegredo<SegredoMeta>(admin, orgId, conexao.id);
+  if (!segredo) throw new Error("Falta a conexão de publicação na Meta, com permissão de edição (Configurações → Meta (publicação)).");
+  const meta = new ClienteMetaEscrita({ token: segredo.token, admin, organizacaoId: orgId, campanhaId: montada?.id ?? null, metaCampaignId, usuarioId: usuario.id });
+  return {
+    orgId,
+    metaCampaignId,
+    usuario,
+    supabase,
+    admin,
+    meta,
+    token: segredo.token,
+    campanha,
+    conjuntos: (conjuntos ?? []) as EstruturaConjunto[],
+    anuncios: anuncios ?? [],
+    montada,
+    teto: Number(config?.teto_verba_diaria) || 0,
+    moeda: (org?.moeda as string) || "BRL",
+    fuso: (org?.fuso as string) || "America/Sao_Paulo",
+  };
+}
+type Contexto = Awaited<ReturnType<typeof contexto>>;
+
+/** Relê a conta daqui a 2 minutos (a Meta já recalculou a veiculação) e atualiza a tela. */
+async function refletir(admin: Admin, orgId: string, accountId: string) {
+  await admin.rpc("enfileirar_sincronizacao", { p_org: orgId, p_tipo: "meta", p_alvo: accountId, p_modo: "manual", p_atraso: 120 });
+  refresh();
+}
+
+const auditar = (ctx: Contexto, acao: string, detalhes: Record<string, unknown>) =>
+  ctx.supabase.rpc("registrar_auditoria", { p_org: ctx.orgId, p_acao: acao, p_detalhes: { meta_campaign_id: ctx.metaCampaignId, campanha: ctx.montada?.id ?? null, ...detalhes } });
+
+function conjuntoDa(ctx: Contexto, adsetId: string) {
+  const c = ctx.conjuntos.find((x) => x.adset_id === adsetId);
+  if (!c) throw new Error("Este conjunto não é desta campanha.");
+  if (removido(c.effective_status)) throw new Error("Este conjunto foi excluído ou arquivado na Meta.");
+  return c;
+}
+
+function anuncioDa(ctx: Contexto, adId: string) {
+  const a = ctx.anuncios.find((x) => x.ad_id === adId);
+  if (!a) throw new Error("Este anúncio não é desta campanha.");
+  if (removido(a.status)) throw new Error("Este anúncio foi excluído ou arquivado na Meta.");
+  return a;
+}
+
+/** O rascunho do assistente acompanha a verba do lugar onde ela foi montada (usado pelos testes de anúncio). */
+async function anotarVerbaNoRascunho(admin: Admin, montada: Contexto["montada"], metaCampaignId: string, alvo: string, tipo: TipoVerba, valor: number) {
+  if (!montada || (alvo !== metaCampaignId && alvo !== montada.meta_adset_id)) return;
+  const r = (montada.rascunho ?? {}) as Record<string, unknown>;
+  await admin
+    .from("campanhas_assistente")
+    .update({ rascunho: { ...r, [tipo === "total" ? "verba_total" : "verba_diaria"]: valor }, atualizado_em: new Date().toISOString() })
+    .eq("id", montada.id);
+}
+
+// ───────────────────────────── Pausar e reativar conjunto ou anúncio ─────────────────────────────
+
+export async function mudarSituacao(_: Resultado, dados: FormData): Promise<Resultado> {
+  const objeto = dados.get("objeto") === "conjunto" ? "conjunto" : "anuncio";
+  const alvo = String(dados.get("alvo"));
+  const acao = dados.get("acao") === "reativar" ? "reativar" : "pausar";
+  try {
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")));
+    const agora = new Date().toISOString();
+    if (objeto === "conjunto") {
+      const c = conjuntoDa(ctx, alvo);
+      if (acao === "pausar" && c.status !== "ACTIVE") return { erro: "Este conjunto já está pausado." };
+      if (acao === "reativar" && c.status !== "PAUSED") return { erro: "Este conjunto não está pausado." };
+      await (acao === "pausar" ? ctx.meta.pausar(alvo) : ctx.meta.ativar(alvo));
+      await ctx.admin
+        .from("meta_conjuntos")
+        .update({ status: acao === "pausar" ? "PAUSED" : "ACTIVE", effective_status: acao === "pausar" ? "PAUSED" : "ACTIVE", lido_em: agora })
+        .eq("organizacao_id", ctx.orgId)
+        .eq("adset_id", alvo);
+      for (const a of ctx.anuncios.filter((x) => x.adset_id === alvo)) {
+        const novo = statusAnuncioDepois("conjunto", acao, a.status);
+        if (novo !== a.status) await ctx.admin.from("meta_anuncios").update({ status: novo }).eq("organizacao_id", ctx.orgId).eq("ad_id", a.ad_id);
+      }
+      await auditar(ctx, acao === "pausar" ? "conjunto.pausado" : "conjunto.reativado", { conjunto: alvo });
+      await refletir(ctx.admin, ctx.orgId, ctx.campanha.account_id);
+      return {
+        mensagem:
+          acao === "pausar"
+            ? `“${c.nome ?? alvo}” foi pausado. Os anúncios dele param de veicular em alguns minutos.`
+            : `“${c.nome ?? alvo}” foi reativado. Os anúncios ativos dele voltam a veicular em alguns minutos.`,
+      };
+    }
+    const a = anuncioDa(ctx, alvo);
+    if (acao === "pausar" && a.status === "PAUSED") return { erro: "Este anúncio já está pausado." };
+    if (acao === "reativar" && a.status !== "PAUSED") return { erro: "Este anúncio não foi pausado por conta própria: o que está parado é o conjunto ou a campanha." };
+    await (acao === "pausar" ? ctx.meta.pausar(alvo) : ctx.meta.ativar(alvo));
+    await ctx.admin
+      .from("meta_anuncios")
+      .update({ status: statusAnuncioDepois("anuncio", acao, a.status) })
+      .eq("organizacao_id", ctx.orgId)
+      .eq("ad_id", alvo);
+    await auditar(ctx, acao === "pausar" ? "anuncio.pausado" : "anuncio.reativado", { anuncio: alvo });
+    await refletir(ctx.admin, ctx.orgId, ctx.campanha.account_id);
+    return {
+      mensagem:
+        acao === "pausar"
+          ? `“${a.nome ?? alvo}” foi pausado. Os outros anúncios do conjunto continuam e ficam com a verba dele.`
+          : `“${a.nome ?? alvo}” voltou ao ar. A Meta pode analisá-lo de novo antes de veicular.`,
+    };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+}
+
+// ───────────────────────────── Verba ─────────────────────────────
+
+interface VerbaViva {
+  daily_budget?: string;
+  lifetime_budget?: string;
+  end_time?: string;
+  stop_time?: string;
+  start_time?: string;
+}
+
+/** O orçamento de uma campanha ou de um conjunto como a Meta tem agora, com o gasto lido. */
+async function orcamentoAoVivo(
+  meta: ClienteMetaEscrita,
+  admin: Admin,
+  orgId: string,
+  objeto: "campanha" | "conjunto",
+  alvo: string,
+  campaignId: string,
+  nome: string,
+  conjuntos: EstruturaConjunto[],
+  moedaOrg: string,
+): Promise<Orcamento> {
+  const vivo = await meta.get<VerbaViva>(alvo, { fields: objeto === "campanha" ? "daily_budget,lifetime_budget,stop_time" : "daily_budget,lifetime_budget,end_time" });
+  const total = Number(vivo.lifetime_budget) > 0;
+  if (!total && !(Number(vivo.daily_budget) > 0))
+    throw new Error(objeto === "campanha" ? "A verba desta campanha fica nos conjuntos: mude a verba de cada conjunto." : "Este conjunto não tem verba própria: a verba fica na campanha.");
+  const { data: gastos } =
+    objeto === "campanha"
+      ? await admin.from("meta_campanha_dia").select("gasto").eq("organizacao_id", orgId).eq("campaign_id", alvo)
+      : await admin.from("meta_anuncio_dia").select("gasto").eq("organizacao_id", orgId).eq("adset_id", alvo);
+  const fins = conjuntos
+    .filter((c) => !removido(c.effective_status))
+    .map((c) => c.fim)
+    .filter((f): f is string => !!f)
+    .sort();
+  const centavos = Number(total ? vivo.lifetime_budget : vivo.daily_budget);
+  return {
+    objeto,
+    id: alvo,
+    campaignId,
+    nome,
+    tipo: total ? "total" : "diario",
+    valor: centavos / (menorUnidade(1, moedaOrg) || 1),
+    gasto: somar(gastos),
+    fim: (objeto === "campanha" ? vivo.stop_time : vivo.end_time) ?? (objeto === "campanha" ? (fins.at(-1) ?? null) : null),
+  };
+}
+
+export async function mudarVerba(_: Resultado, dados: FormData): Promise<Resultado> {
+  const objeto = dados.get("objeto") === "conjunto" ? "conjunto" : "campanha";
+  const alvo = String(dados.get("alvo"));
+  const valor = numero(dados.get("verba"));
+  try {
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")));
+    if (objeto === "campanha" && alvo !== ctx.metaCampaignId) return { erro: "Campanha inválida." };
+    const nome = objeto === "conjunto" ? (conjuntoDa(ctx, alvo).nome ?? alvo) : (ctx.campanha.nome ?? alvo);
+    const atual = await orcamentoAoVivo(ctx.meta, ctx.admin, ctx.orgId, objeto, alvo, ctx.metaCampaignId, nome, ctx.conjuntos, ctx.moeda);
+    const agora = new Date();
+    const erro = checarVerba({ tipo: atual.tipo, novo: valor, gasto: atual.gasto, fim: atual.fim ? new Date(atual.fim) : null, teto: ctx.teto, moeda: ctx.moeda, agora });
+    if (erro) return { erro };
+    if (valor === atual.valor) return { erro: "A verba informada é a mesma de agora." };
+    const campo = atual.tipo === "total" ? "lifetime_budget" : "daily_budget";
+    await ctx.meta.atualizar(alvo, { [campo]: menorUnidade(valor, ctx.moeda) });
+    await ctx.admin
+      .from(objeto === "campanha" ? "meta_campanhas" : "meta_conjuntos")
+      .update({ [atual.tipo === "total" ? "orcamento_total" : "orcamento_diario"]: valor })
+      .eq("organizacao_id", ctx.orgId)
+      .eq(objeto === "campanha" ? "campaign_id" : "adset_id", alvo);
+    await anotarVerbaNoRascunho(ctx.admin, ctx.montada, ctx.metaCampaignId, alvo, atual.tipo, valor);
+    await auditar(ctx, "campanha.verba_ajustada", { objeto, alvo, tipo: atual.tipo, de: atual.valor, para: valor });
+    await refletir(ctx.admin, ctx.orgId, ctx.campanha.account_id);
+    const f = (v: number) => formatarMoeda(v, ctx.moeda);
+    const grande = atual.valor && Math.abs(valor / atual.valor - 1) > 0.2 ? " Mudar a verba em mais de 20% pode fazer a Meta reaprender por alguns dias." : "";
+    return { mensagem: `Verba de “${nome}”: de ${f(atual.valor)} para ${f(valor)}${atual.tipo === "diario" ? " por dia" : " no total"}.${grande}` };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+}
+
+// ───────────────────────────── Data de fim ─────────────────────────────
+
+/**
+ * Nova data de fim de um conjunto ou da campanha inteira (todos os conjuntos vivos, e a própria campanha quando
+ * ela tem data de fim). Com orçamento total, o que falta gastar passa a se espalhar até a nova data.
+ */
+export async function mudarFim(_: Resultado, dados: FormData): Promise<Resultado> {
+  const objeto = dados.get("objeto") === "conjunto" ? "conjunto" : "campanha";
+  const alvo = String(dados.get("alvo"));
+  const local = String(dados.get("fim") ?? "");
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(local)) return { erro: "Informe a nova data e hora de fim." };
+  try {
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")));
+    if (objeto === "campanha" && alvo !== ctx.metaCampaignId) return { erro: "Campanha inválida." };
+    const alvos = objeto === "conjunto" ? [conjuntoDa(ctx, alvo)] : ctx.conjuntos.filter((c) => !removido(c.effective_status));
+    if (!alvos.length) return { erro: "Esta campanha não tem conjuntos para mudar." };
+    const novoIso = horarioComFuso(local, ctx.fuso);
+    const novoFim = new Date(novoIso);
+    const agora = new Date();
+    const campanhaViva = await ctx.meta.get<VerbaViva>(ctx.metaCampaignId, { fields: "lifetime_budget,stop_time" });
+    const mexerNaCampanha = objeto === "campanha" && !!campanhaViva.stop_time;
+    const totalCampanha = Number(campanhaViva.lifetime_budget) > 0;
+    const gastoCampanha = totalCampanha ? somar((await ctx.admin.from("meta_campanha_dia").select("gasto").eq("organizacao_id", ctx.orgId).eq("campaign_id", ctx.metaCampaignId)).data) : 0;
+
+    for (const c of alvos) {
+      const vivo = await ctx.meta.get<VerbaViva>(c.adset_id, { fields: "lifetime_budget,start_time,end_time" });
+      const totalConjunto = Number(vivo.lifetime_budget) > 0;
+      const gasto = totalConjunto ? somar((await ctx.admin.from("meta_anuncio_dia").select("gasto").eq("organizacao_id", ctx.orgId).eq("adset_id", c.adset_id)).data) : gastoCampanha;
+      const erro = checarFim({
+        novoFim,
+        agora,
+        inicio: vivo.start_time ? new Date(vivo.start_time) : null,
+        fimCampanha: !mexerNaCampanha && campanhaViva.stop_time ? new Date(campanhaViva.stop_time) : null,
+        total: totalConjunto ? Number(vivo.lifetime_budget) / menorUnidade(1, ctx.moeda) : totalCampanha ? Number(campanhaViva.lifetime_budget) / menorUnidade(1, ctx.moeda) : null,
+        gasto,
+        teto: ctx.teto,
+        moeda: ctx.moeda,
+        fuso: ctx.fuso,
+      });
+      if (erro) return { erro: alvos.length > 1 ? `${c.nome ?? c.adset_id}: ${erro}` : erro };
+    }
+
+    // A campanha primeiro (o conjunto não pode terminar depois dela), depois os conjuntos.
+    if (mexerNaCampanha) await ctx.meta.atualizar(ctx.metaCampaignId, { stop_time: novoIso });
+    for (const c of alvos) await ctx.meta.atualizar(c.adset_id, { end_time: novoIso });
+    if (mexerNaCampanha) await ctx.admin.from("meta_campanhas").update({ fim: novoFim.toISOString() }).eq("organizacao_id", ctx.orgId).eq("campaign_id", ctx.metaCampaignId);
+    await ctx.admin
+      .from("meta_conjuntos")
+      .update({ fim: novoFim.toISOString() })
+      .eq("organizacao_id", ctx.orgId)
+      .in(
+        "adset_id",
+        alvos.map((c) => c.adset_id),
+      );
+    await auditar(ctx, "campanha.fim_alterado", { objeto, alvo, conjuntos: alvos.map((c) => c.adset_id), de: alvos.map((c) => c.fim), para: novoFim.toISOString() });
+    await refletir(ctx.admin, ctx.orgId, ctx.campanha.account_id);
+    const quando = novoFim.toLocaleString("pt-BR", { timeZone: ctx.fuso, dateStyle: "short", timeStyle: "short" });
+    return { mensagem: objeto === "campanha" ? `A campanha agora termina em ${quando}.` : `“${alvos[0].nome ?? alvo}” agora termina em ${quando}.` };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+}
+
+// ───────────────────────────── Nome ─────────────────────────────
+
+export async function renomear(_: Resultado, dados: FormData): Promise<Resultado> {
+  const objeto = (["campanha", "conjunto", "anuncio"] as const).find((o) => o === dados.get("objeto")) ?? "anuncio";
+  const alvo = String(dados.get("alvo"));
+  const nome = String(dados.get("nome") ?? "").trim();
+  if (nome.length < 2 || nome.length > 200) return { erro: "O nome precisa ter de 2 a 200 caracteres." };
+  try {
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")));
+    const org = ctx.orgId;
+    let antes: string | null;
+    if (objeto === "campanha") {
+      if (alvo !== ctx.metaCampaignId) return { erro: "Campanha inválida." };
+      antes = ctx.campanha.nome;
+    } else antes = objeto === "conjunto" ? conjuntoDa(ctx, alvo).nome : anuncioDa(ctx, alvo).nome;
+    if (antes === nome) return { erro: "O nome é o mesmo de agora." };
+    await ctx.meta.atualizar(alvo, { name: nome });
+    if (objeto === "campanha") {
+      await ctx.admin.from("meta_campanhas").update({ nome }).eq("organizacao_id", org).eq("campaign_id", alvo);
+      await ctx.admin.from("meta_anuncios").update({ campaign_name: nome }).eq("organizacao_id", org).eq("campaign_id", alvo);
+      if (ctx.montada) await ctx.admin.from("campanhas_assistente").update({ nome, atualizado_em: new Date().toISOString() }).eq("id", ctx.montada.id);
+    } else if (objeto === "conjunto") {
+      await ctx.admin.from("meta_conjuntos").update({ nome }).eq("organizacao_id", org).eq("adset_id", alvo);
+      await ctx.admin.from("meta_anuncios").update({ adset_name: nome }).eq("organizacao_id", org).eq("adset_id", alvo);
+      if (ctx.montada) await ctx.admin.from("conjuntos_assistente").update({ nome }).eq("organizacao_id", org).eq("meta_adset_id", alvo);
+    } else await ctx.admin.from("meta_anuncios").update({ nome }).eq("organizacao_id", org).eq("ad_id", alvo);
+    await auditar(ctx, `${objeto}.renomeado`, { alvo, de: antes, para: nome });
+    await refletir(ctx.admin, ctx.orgId, ctx.campanha.account_id);
+    return { mensagem: `Nome trocado para “${nome}”.` };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+}
+
+// ───────────────────────────── Passar verba para outra campanha ─────────────────────────────
+
+/** "campanha:<id>" ou "conjunto:<id>" (o orçamento de origem ou de destino). */
+const lerLugar = (v: FormDataEntryValue | null) => {
+  const [objeto, id] = String(v ?? "").split(":");
+  if ((objeto !== "campanha" && objeto !== "conjunto") || !/^\d+$/.test(id ?? "")) return null;
+  return { objeto: objeto as "campanha" | "conjunto", id };
+};
+
+async function conjuntosDaCampanha(admin: SupabaseClient, orgId: string, campaignId: string) {
+  const { data } = await admin
+    .from("meta_conjuntos")
+    .select("adset_id, campaign_id, nome, status, effective_status, orcamento_diario, orcamento_total, inicio, fim, otimizacao, evento, publico")
+    .eq("organizacao_id", orgId)
+    .eq("campaign_id", campaignId);
+  return (data ?? []) as EstruturaConjunto[];
+}
+
+/**
+ * Tira `valor` do orçamento de origem (desta campanha) e põe no de destino (outra campanha da organização).
+ * Primeiro reduz a origem, depois aumenta o destino; se o destino falhar, devolve a verba à origem.
+ */
+export async function transferirVerba(_: Resultado, dados: FormData): Promise<Resultado> {
+  const origemLugar = lerLugar(dados.get("origem"));
+  const destinoLugar = lerLugar(dados.get("destino"));
+  const destinoCampanha = String(dados.get("destino_campanha") ?? "");
+  const valor = numero(dados.get("valor"));
+  if (!origemLugar || !destinoLugar) return { erro: "Escolha de onde sai e para onde vai a verba." };
+  try {
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")));
+    const outra = await contexto(ctx.orgId, destinoCampanha);
+    const origemOk = origemLugar.objeto === "campanha" ? origemLugar.id === ctx.metaCampaignId : ctx.conjuntos.some((c) => c.adset_id === origemLugar.id && !removido(c.effective_status));
+    const destinoOk =
+      destinoLugar.objeto === "campanha" ? destinoLugar.id === outra.metaCampaignId : outra.conjuntos.some((c) => c.adset_id === destinoLugar.id && !removido(c.effective_status));
+    if (!origemOk || !destinoOk) return { erro: "A origem precisa ser desta campanha e o destino, da campanha escolhida." };
+
+    const nomeDe = (c: Contexto, l: { objeto: string; id: string }) =>
+      l.objeto === "campanha" ? (c.campanha.nome ?? l.id) : `${c.campanha.nome ?? c.metaCampaignId} › ${c.conjuntos.find((x) => x.adset_id === l.id)?.nome ?? l.id}`;
+    const origem = await orcamentoAoVivo(ctx.meta, ctx.admin, ctx.orgId, origemLugar.objeto, origemLugar.id, ctx.metaCampaignId, nomeDe(ctx, origemLugar), ctx.conjuntos, ctx.moeda);
+    const destino = await orcamentoAoVivo(outra.meta, outra.admin, outra.orgId, destinoLugar.objeto, destinoLugar.id, outra.metaCampaignId, nomeDe(outra, destinoLugar), await conjuntosDaCampanha(outra.admin, outra.orgId, outra.metaCampaignId), ctx.moeda);
+    const plano = planoTransferencia(origem, destino, valor, ctx.teto, ctx.moeda, new Date());
+    if ("erro" in plano) return { erro: plano.erro };
+
+    const campo = origem.tipo === "total" ? "lifetime_budget" : "daily_budget";
+    const coluna = origem.tipo === "total" ? "orcamento_total" : "orcamento_diario";
+    await ctx.meta.atualizar(origem.id, { [campo]: menorUnidade(plano.origem, ctx.moeda) });
+    try {
+      await outra.meta.atualizar(destino.id, { [campo]: menorUnidade(plano.destino, ctx.moeda) });
+    } catch (e) {
+      const devolvida = await ctx.meta
+        .atualizar(origem.id, { [campo]: menorUnidade(origem.valor, ctx.moeda) })
+        .then(() => true)
+        .catch(() => false);
+      return {
+        erro: `A Meta recusou a verba nova de “${destino.nome}”: ${mensagem(e)} ${
+          devolvida ? "A verba da origem voltou ao que era." : `Atenção: a origem ficou com ${formatarMoeda(plano.origem, ctx.moeda)}; ajuste a verba dela de volta.`
+        }`,
+      };
+    }
+    const gravarLocal = (c: Contexto, l: Orcamento, novo: number) =>
+      c.admin
+        .from(l.objeto === "campanha" ? "meta_campanhas" : "meta_conjuntos")
+        .update({ [coluna]: novo })
+        .eq("organizacao_id", c.orgId)
+        .eq(l.objeto === "campanha" ? "campaign_id" : "adset_id", l.id);
+    await gravarLocal(ctx, origem, plano.origem);
+    await gravarLocal(outra, destino, plano.destino);
+    await anotarVerbaNoRascunho(ctx.admin, ctx.montada, ctx.metaCampaignId, origem.id, origem.tipo, plano.origem);
+    await anotarVerbaNoRascunho(outra.admin, outra.montada, outra.metaCampaignId, destino.id, destino.tipo, plano.destino);
+    await auditar(ctx, "campanha.verba_transferida", {
+      origem: origem.id,
+      destino: destino.id,
+      destino_campanha: outra.metaCampaignId,
+      valor,
+      tipo: origem.tipo,
+      origem_de: origem.valor,
+      origem_para: plano.origem,
+      destino_de: destino.valor,
+      destino_para: plano.destino,
+    });
+    await refletir(ctx.admin, ctx.orgId, ctx.campanha.account_id);
+    if (outra.campanha.account_id !== ctx.campanha.account_id) await refletir(outra.admin, outra.orgId, outra.campanha.account_id);
+    const f = (v: number) => formatarMoeda(v, ctx.moeda);
+    const sufixo = origem.tipo === "diario" ? " por dia" : " no total";
+    return {
+      mensagem: `Passou ${f(valor)}${sufixo}: “${origem.nome}” foi de ${f(origem.valor)} para ${f(plano.origem)}, e “${destino.nome}” de ${f(destino.valor)} para ${f(plano.destino)}.`,
+    };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+}

@@ -1,18 +1,20 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { IconeExterno, IconeSeta, IconeVoltar } from "@/components/Icones";
-import { Aviso, BotaoLink, Cartao, Etiqueta, Tabela, Titulo } from "@/components/ui";
+import { Aviso, BotaoLink, Etiqueta, Titulo } from "@/components/ui";
 import { exigirGestao } from "@/lib/auth/sessao";
 import { linkGerenciador } from "@/lib/campanhas/lista";
 import { carregarMetas } from "@/lib/campanhas/metas";
-import { ROTULO_VEICULACAO, situacaoPelosAnuncios, veiculacaoPelosAnuncios } from "@/lib/campanhas/veiculacao";
+import { situacaoPelosAnuncios, veiculacaoPelosAnuncios } from "@/lib/campanhas/veiculacao";
 import { carregarRastreio, rotuloSaude } from "@/lib/rastreio/situacao";
 import { rotaDesempenho, rotaOrg } from "@/lib/rotas";
+import { CartaoEstrutura } from "../CartaoEstrutura";
 import { CartaoMetas } from "../CartaoMetas";
 import { CartaoVeiculacao } from "../CartaoVeiculacao";
 
-// Gerenciar › campanha criada no Gerenciador de Anúncios (endereço pelo id da Meta). Aqui só se pausa e
-// reativa; verba, público e anúncios continuam sendo mudados no Gerenciador.
+// Gerenciar › campanha criada no Gerenciador de Anúncios (endereço pelo id da Meta). Aqui se pausa e reativa a
+// campanha, os conjuntos e os anúncios, e se muda verba, data de fim e nomes; criar anúncios e mudar o
+// público ainda é no Gerenciador.
 
 export async function CampanhaExterna({ slug, metaId }: { slug: string; metaId: string }) {
   const { org, supabase } = await exigirGestao(slug);
@@ -64,7 +66,7 @@ export async function CampanhaExterna({ slug, metaId }: { slug: string; metaId: 
 
       <div className="grid gap-6">
         <Aviso>
-          Esta campanha foi criada direto no Gerenciador de Anúncios. Aqui você pausa e reativa a campanha; para mudar verba, público ou anúncios, use o Gerenciador.
+          Esta campanha foi criada direto no Gerenciador de Anúncios. Aqui você pausa e reativa campanha, conjuntos e anúncios e muda verba, datas e nomes. Para criar anúncios ou mudar o público, ainda use o Gerenciador.
           {gerenciador && (
             <>
               {" "}
@@ -88,26 +90,14 @@ export async function CampanhaExterna({ slug, metaId }: { slug: string; metaId: 
 
         <CartaoMetas orgId={org.id} metaCampaignId={metaId} metas={metas} funil={org.funil} moeda={org.moeda} />
 
-        <Cartao titulo="Conjuntos e anúncios" descricao="Como a última leitura da Meta encontrou cada anúncio." rente>
-          <Tabela>
-            <thead>
-              <tr>
-                <th>Anúncio</th>
-                <th>Conjunto</th>
-                <th>Veiculação</th>
-              </tr>
-            </thead>
-            <tbody>
-              {anuncios.map((a) => (
-                <tr key={a.ad_id}>
-                  <td className="font-medium text-ink">{a.nome ?? a.ad_id}</td>
-                  <td className="text-sm text-ink-2">{a.adset_name ?? a.adset_id}</td>
-                  <td className="whitespace-nowrap">{ROTULO_VEICULACAO[a.status ?? ""] ?? a.status}</td>
-                </tr>
-              ))}
-            </tbody>
-          </Tabela>
-        </Cartao>
+        <CartaoEstrutura
+          supabase={supabase}
+          org={org}
+          metaCampaignId={metaId}
+          podeAgir
+          publicacaoAtiva={conexao?.status === "ativa"}
+          rotaConfiguracoes={rotaOrg(slug, "/configuracoes")}
+        />
       </div>
     </>
   );
