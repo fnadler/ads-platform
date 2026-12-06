@@ -121,12 +121,28 @@ export function Etiqueta({ tom = "info", children }: { tom?: Tom; children: Reac
   );
 }
 
-export function Titulo({ children, descricao, acoes, sobrancelha }: { children: ReactNode; descricao?: ReactNode; acoes?: ReactNode; sobrancelha?: ReactNode }) {
+export function Titulo({
+  children,
+  descricao,
+  acoes,
+  sobrancelha,
+  aoLado,
+}: {
+  children: ReactNode;
+  descricao?: ReactNode;
+  acoes?: ReactNode;
+  sobrancelha?: ReactNode;
+  /** Junto do título (ex.: “Trocar nome”). */
+  aoLado?: ReactNode;
+}) {
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
       <div className="min-w-0">
         {sobrancelha && <div className="sobrancelha mb-1.5">{sobrancelha}</div>}
-        <h1 className="title-page text-2xl text-ink sm:text-3xl">{children}</h1>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <h1 className="title-page text-2xl text-ink sm:text-3xl">{children}</h1>
+          {aoLado}
+        </div>
         {descricao && <p className="mt-2 max-w-3xl text-base text-ink-2">{descricao}</p>}
       </div>
       {acoes}
@@ -200,14 +216,30 @@ export function Esqueleto({ className }: { className?: string }) {
 export const corAnuncio = (indice: number) => `var(--color-ad-${(indice % 6) + 1})`;
 
 /** Miniatura vertical 9:16 do criativo, com a faixa da cor do anúncio no topo. */
-export function MiniaturaCriativo({ src, tipo = "imagem", cor, className, controles }: { src?: string | null; tipo?: "video" | "imagem"; cor?: string; className?: string; controles?: boolean }) {
+export function MiniaturaCriativo({
+  src,
+  tipo = "imagem",
+  cor,
+  className,
+  controles,
+  natural,
+}: {
+  src?: string | null;
+  tipo?: "video" | "imagem";
+  cor?: string;
+  className?: string;
+  controles?: boolean;
+  /** No formato do próprio arquivo (quadrado, 4:5, 9:16), sem cortar. Sem arquivo, um quadrado vazio. */
+  natural?: boolean;
+}) {
+  const midia = natural ? "block h-auto w-full" : "h-full w-full object-cover";
   return (
-    <div className={juntar("relative aspect-[9/16] shrink-0 overflow-hidden rounded-md border border-line bg-sunken", className)}>
+    <div className={juntar("relative shrink-0 overflow-hidden rounded-md border border-line bg-sunken", natural ? (src ? "" : "aspect-square") : "aspect-[9/16]", className)}>
       {src ? (
         tipo === "video" ? (
-          <video src={src} className="h-full w-full object-cover" muted controls={controles} preload="metadata" />
+          <video src={src} className={midia} muted controls={controles} preload="metadata" playsInline />
         ) : (
-          <img src={src} alt="" className="h-full w-full object-cover" />
+          <img src={src} alt="" className={midia} />
         )
       ) : null}
       {cor && <span className="absolute inset-x-0 top-0 h-1" style={{ background: cor }} />}

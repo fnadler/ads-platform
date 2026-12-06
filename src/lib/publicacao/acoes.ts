@@ -490,48 +490,76 @@ export async function ativarCampanha(_: Resultado, dados: FormData): Promise<Res
 // ───────────────────────────── Campanha no ar: anúncios novos e edições ─────────────────────────────
 
 /**
- * Editar um anúncio publicado: o criativo na Meta não muda depois de criado, então cria-se um criativo novo com a
- * mesma mídia (já enviada à Meta) e os mesmos textos, para a pessoa mudar o que quiser. Ao publicar, o anúncio
- * novo vai ao ar e o antigo é pausado.
+ * Editar um anúncio publicado, numa janela: cria a versão nova (mesma mídia, textos novos) e já envia para publicar.
+ * A antiga é pausada assim que a nova é criada (a nova ainda passa pela análise da Meta). Se já houver uma edição
+ * esperando deste anúncio, ela é atualizada em vez de criar outra.
  */
-export async function prepararEdicao(_: Resultado, dados: FormData): Promise<Resultado> {
-  const orgId = String(dados.get("organizacao_id"));
-  const id = String(dados.get("id"));
+export async function editarAnuncio(_: Resultado, dados: FormData): Promise<Resultado> {
+  const v = Criativo.safeParse(Object.fromEntries(dados));
+  if (!v.success) return { erro: v.error.issues[0].message };
+  const { organizacao_id: orgId, id, ...campos } = v.data;
   try {
-    await acessoOrganizacao(orgId, "gestor");
+    const { usuario, supabase } = await acessoOrganizacao(orgId, "gestor");
     const admin = criarClienteAdmin();
     const { data: c } = await admin.from("criativos_assistente").select("*").eq("id", id).eq("organizacao_id", orgId).maybeSingle();
     if (!c) return { erro: "Anúncio não encontrado." };
     const { data: campanha } = await admin.from("campanhas_assistente").select("status").eq("id", c.campanha_id).single();
-    if (campanha?.status !== "ativa") return { erro: "Só dá para editar anúncios de campanha ativa. Antes de ativar, exclua e monte de novo." };
-    if (c.status !== "criado" || !c.meta_creative_id) return { erro: "Este anúncio ainda não foi publicado: edite direto nos campos." };
+    if (campanha?.status !== "ativa") return { erro: "Só dá para editar assim anúncios de campanha ativa." };
+    if (c.status !== "criado" || !c.meta_creative_id) return { erro: "Este anúncio ainda não foi publicado." };
     if ((c.tipo === "video" && (!c.meta_video_id || !c.meta_thumb_url)) || (c.tipo === "imagem" && !c.meta_image_hash))
       return { erro: "Não encontrei a mídia deste anúncio na Meta. Envie o arquivo de novo como anúncio novo." };
-    const { data: todos } = await admin.from("criativos_assistente").select("nome, substitui_criativo_id, status").eq("campanha_id", c.campanha_id).eq("organizacao_id", orgId);
-    if ((todos ?? []).some((x) => x.substitui_criativo_id === id && x.status !== "criado")) return { erro: "Já há uma edição deste anúncio esperando publicação, abaixo." };
-    const { error } = await admin.from("criativos_assistente").insert({
-      organizacao_id: orgId,
-      campanha_id: c.campanha_id,
-      ordem: (todos ?? []).length,
-      nome: nomeDaEdicao(c.nome, (todos ?? []).map((x) => x.nome)),
-      tipo: c.tipo,
-      arquivo_path: c.arquivo_path,
-      arquivo_nome: c.arquivo_nome,
-      mime: c.mime,
-      tamanho: c.tamanho,
-      texto: c.texto,
-      titulo: c.titulo,
-      chamada: c.chamada,
-      url_destino: c.url_destino,
-      status: "processado",
-      meta_video_id: c.meta_video_id,
-      meta_image_hash: c.meta_image_hash,
-      meta_thumb_url: c.meta_thumb_url,
-      substitui_criativo_id: id,
-    });
+    const novos = { nome: campos.nome, texto: campos.texto, titulo: campos.titulo, chamada: campos.chamada, url_destino: campos.url_destino || null };
+    if (novos.texto === c.texto && novos.titulo === c.titulo && novos.chamada === c.chamada && (novos.url_destino ?? null) === (c.url_destino ?? null))
+      return { erro: "Nada mudou no texto, no título, no botão ou na página de destino." };
+
+    const { data: todos } = await admin.from("criativos_assistente").select("*").eq("campanha_id", c.campanha_id).eq("organizacao_id", orgId);
+    const pendente = (todos ?? []).find((x) => x.substitui_criativo_id === id && x.status !== "criado");
+    let edicaoId: string;
+    if (pendente) {
+      const { error } = await admin.from("criativos_assistente").update({ ...novos, status: "processado", erro: null }).eq("id", pendente.id);
+      if (error) return { erro: error.message };
+      edicaoId = pendente.id;
+    } else {
+      const { data: criado, error } = await admin
+        .from("criativos_assistente")
+        .insert({
+          organizacao_id: orgId,
+          campanha_id: c.campanha_id,
+          ordem: (todos ?? []).length,
+          ...novos,
+          tipo: c.tipo,
+          arquivo_path: c.arquivo_path,
+          arquivo_nome: c.arquivo_nome,
+          mime: c.mime,
+          tamanho: c.tamanho,
+          status: "processado",
+          meta_video_id: c.meta_video_id,
+          meta_image_hash: c.meta_image_hash,
+          meta_thumb_url: c.meta_thumb_url,
+          substitui_criativo_id: id,
+        })
+        .select("id")
+        .single();
+      if (error || !criado) return { erro: error?.message ?? "Não foi possível criar a edição." };
+      edicaoId = criado.id;
+    }
+
+    // Publica junto o que mais estiver esperando; se algo esperando tem problema, não publica nada.
+    const { data: depois } = await admin.from("criativos_assistente").select("*").eq("campanha_id", c.campanha_id).eq("organizacao_id", orgId);
+    const esperando = (depois ?? []).filter((x) => x.status !== "criado");
+    const problemas = problemasDosCriativos(esperando as CriativoRascunho[]);
+    if (problemas.length) {
+      refresh();
+      return { erro: `A edição foi guardada, mas não publicada: ${problemas.map((p) => p.texto).join(" ")} Resolva em “Anúncios novos”, mais abaixo.` };
+    }
+    await admin.from("campanhas_assistente").update({ erro: null, atualizado_em: agoraIso() }).eq("id", c.campanha_id);
+    const { error } = await admin.rpc("enfileirar_sincronizacao", { p_org: orgId, p_tipo: "meta_publicacao", p_alvo: c.campanha_id, p_modo: "manual" });
     if (error) return { erro: error.message };
+    await supabase.rpc("registrar_auditoria", { p_org: orgId, p_acao: "campanha.anuncio_editado", p_detalhes: { campanha: c.campanha_id, original: id, edicao: edicaoId, por: usuario.id } });
     refresh();
-    return { mensagem: "Edição criada abaixo, com os textos atuais. Mude o que quiser, salve e publique." };
+    return {
+      mensagem: `Edição enviada. Em até 1 minuto o anúncio novo é criado na Meta e “${c.nome}” é pausado. O novo passa pela análise da Meta antes de começar a aparecer.`,
+    };
   } catch (e) {
     return { erro: mensagem(e) };
   }

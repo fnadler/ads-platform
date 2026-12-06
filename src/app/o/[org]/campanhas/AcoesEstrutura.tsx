@@ -1,6 +1,7 @@
 "use client";
 
-import { useActionState, useState, type ReactNode } from "react";
+import { useActionState, useId, useRef, useState, type ReactNode } from "react";
+import { IconeChevron } from "@/components/Icones";
 import type { Resultado } from "@/components/Formulario";
 import { Modal } from "@/components/Modal";
 import { Aviso, Botao, Campo } from "@/components/ui";
@@ -61,34 +62,158 @@ const tituloDe = (p: Pedido) =>
       ? `Excluir ${NOME_OBJETO[p.objeto]}`
       : TITULO[p.tipo];
 
-export function BotaoGestao({ pedido, ctx, rotulo, variante = "secundario" }: { pedido: Pedido; ctx: ContextoGestao; rotulo: string; variante?: "peso" | "secundario" | "fantasma" | "perigo" }) {
+/** A janela de uma ação: diz o que vai acontecer na Meta e só então envia. */
+export function JanelaGestao({ pedido, ctx, vez, aoFechar }: { pedido: Pedido | null; ctx: ContextoGestao; vez: number; aoFechar: () => void }) {
+  return (
+    <Modal aberto={!!pedido} aoFechar={aoFechar} titulo={pedido ? tituloDe(pedido) : ""}>
+      {pedido?.tipo === "campanha" && <FormCampanha key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+      {pedido?.tipo === "situacao" && <FormSituacao key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+      {pedido?.tipo === "verba" && <FormVerba key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+      {pedido?.tipo === "fim" && <FormFim key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+      {pedido?.tipo === "nome" && <FormNome key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+      {pedido?.tipo === "transferir" && <FormTransferir key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+      {pedido?.tipo === "excluir" && <FormExcluir key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+      {pedido?.tipo === "evento" && <FormEvento key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+      {pedido?.tipo === "publico" && <FormPublico key={vez} p={pedido} ctx={ctx} fechar={aoFechar} />}
+    </Modal>
+  );
+}
+
+export function BotaoGestao({
+  pedido,
+  ctx,
+  rotulo,
+  variante = "secundario",
+  icone,
+  className = "px-3",
+}: {
+  pedido: Pedido;
+  ctx: ContextoGestao;
+  rotulo: string;
+  variante?: "peso" | "secundario" | "fantasma" | "perigo";
+  icone?: ReactNode;
+  className?: string;
+}) {
   const [aberto, setAberto] = useState(false);
   const [vez, setVez] = useState(0);
-  const fechar = () => setAberto(false);
   return (
     <>
       <Botao
         type="button"
         variante={variante}
-        className="px-3"
+        className={className}
         onClick={() => {
           setVez((v) => v + 1);
           setAberto(true);
         }}
       >
+        {icone}
         {rotulo}
       </Botao>
-      <Modal aberto={aberto} aoFechar={fechar} titulo={tituloDe(pedido)}>
-        {pedido.tipo === "campanha" && <FormCampanha key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-        {pedido.tipo === "situacao" && <FormSituacao key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-        {pedido.tipo === "verba" && <FormVerba key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-        {pedido.tipo === "fim" && <FormFim key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-        {pedido.tipo === "nome" && <FormNome key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-        {pedido.tipo === "transferir" && <FormTransferir key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-        {pedido.tipo === "excluir" && <FormExcluir key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-        {pedido.tipo === "evento" && <FormEvento key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-        {pedido.tipo === "publico" && <FormPublico key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
-      </Modal>
+      <JanelaGestao pedido={aberto ? pedido : null} ctx={ctx} vez={vez} aoFechar={() => setAberto(false)} />
+    </>
+  );
+}
+
+export interface ItemMenu {
+  rotulo: string;
+  pedido: Pedido;
+  /** Ação destrutiva: vai para o fim, em vermelho, separada das outras. */
+  perigo?: boolean;
+}
+
+/**
+ * “Mais ações”: um botão que abre um menu suspenso (popover nativo, fecha com Esc, clique fora ou rolagem). Escolher
+ * um item fecha o menu e abre a janela da ação, fora do menu.
+ */
+export function MenuAcoes({ ctx, itens, rotulo = "Mais ações" }: { ctx: ContextoGestao; itens: ItemMenu[]; rotulo?: string }) {
+  const id = useId();
+  const menu = useRef<HTMLDivElement>(null);
+  const botao = useRef<HTMLButtonElement>(null);
+  const [pedido, setPedido] = useState<Pedido | null>(null);
+  const [vez, setVez] = useState(0);
+  if (!itens.length) return null;
+  const comuns = itens.filter((i) => !i.perigo);
+  const perigosos = itens.filter((i) => i.perigo);
+
+  function posicionar() {
+    const m = menu.current;
+    const b = botao.current;
+    if (!m || !b) return;
+    const r = b.getBoundingClientRect();
+    const largura = m.offsetWidth;
+    const altura = m.offsetHeight;
+    const esquerda = Math.min(Math.max(8, r.right - largura), window.innerWidth - largura - 8);
+    const abaixo = r.bottom + 6;
+    const topo = abaixo + altura > window.innerHeight - 8 ? Math.max(8, r.top - altura - 6) : abaixo;
+    m.style.left = `${esquerda}px`;
+    m.style.top = `${topo}px`;
+  }
+  function abrir() {
+    const m = menu.current;
+    if (!m) return;
+    m.showPopover();
+    posicionar();
+    m.querySelector<HTMLButtonElement>("[role=menuitem]")?.focus();
+  }
+  function escolher(p: Pedido) {
+    menu.current?.hidePopover();
+    setVez((v) => v + 1);
+    setPedido(p);
+  }
+  function teclas(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const lista = Array.from(menu.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]") ?? []);
+    const atual = lista.indexOf(document.activeElement as HTMLButtonElement);
+    lista[(atual + (e.key === "ArrowDown" ? 1 : -1) + lista.length) % lista.length]?.focus();
+  }
+  const item = (i: ItemMenu) => (
+    <button
+      key={i.rotulo}
+      type="button"
+      role="menuitem"
+      onClick={() => escolher(i.pedido)}
+      className={`flex min-h-11 w-full items-center rounded-md px-3 text-left text-sm font-medium outline-none hover:bg-surface-2 focus-visible:bg-surface-2 ${i.perigo ? "text-err" : "text-ink"}`}
+    >
+      {i.rotulo}
+    </button>
+  );
+  return (
+    <>
+      <button
+        ref={botao}
+        type="button"
+        onClick={abrir}
+        aria-haspopup="menu"
+        aria-controls={id}
+        className="inline-flex min-h-11 items-center gap-1.5 rounded-md px-3 text-sm font-[550] text-ink-2 hover:bg-surface-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+      >
+        {rotulo}
+        <IconeChevron tamanho={16} />
+      </button>
+      <div
+        ref={menu}
+        id={id}
+        popover="auto"
+        role="menu"
+        aria-label={rotulo}
+        onKeyDown={teclas}
+        onToggle={(e) => {
+          if ((e as unknown as ToggleEvent).newState !== "open") return;
+          const fechar = () => {
+            if (menu.current?.matches(":popover-open")) menu.current.hidePopover();
+          };
+          window.addEventListener("scroll", fechar, { once: true, capture: true });
+          window.addEventListener("resize", fechar, { once: true });
+        }}
+        className="fixed inset-auto m-0 w-64 rounded-lg border border-line bg-surface p-1.5 text-ink shadow-pop"
+      >
+        {comuns.map(item)}
+        {perigosos.length > 0 && comuns.length > 0 && <div className="my-1.5 h-px bg-line" />}
+        {perigosos.map(item)}
+      </div>
+      <JanelaGestao pedido={pedido} ctx={ctx} vez={vez} aoFechar={() => setPedido(null)} />
     </>
   );
 }

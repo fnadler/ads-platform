@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
-import { IconeSeta, IconeVoltar } from "@/components/Icones";
+import { IconeLapis, IconeSeta, IconeVoltar } from "@/components/Icones";
 import { BotaoLink, Etiqueta, Titulo } from "@/components/ui";
 import { exigirGestao } from "@/lib/auth/sessao";
 import { linkGerenciador } from "@/lib/campanhas/lista";
@@ -9,6 +9,7 @@ import { situacaoPelosAnuncios } from "@/lib/campanhas/veiculacao";
 import { carregarRastreio, rotuloSaude } from "@/lib/rastreio/situacao";
 import { rotaDesempenho, rotaOrg } from "@/lib/rotas";
 import { CartaoMetas } from "../CartaoMetas";
+import { BotaoGestao } from "../AcoesEstrutura";
 import { GestaoCampanha } from "../GestaoCampanha";
 
 // Gerenciar › campanha criada no Gerenciador de Anúncios (endereço pelo id da Meta). A gestão do dia a dia é a
@@ -40,6 +41,18 @@ export async function CampanhaExterna({ slug, metaId }: { slug: string; metaId: 
   return (
     <>
       <Titulo
+        aoLado={
+          conexao?.status === "ativa" ? (
+            <BotaoGestao
+              ctx={{ orgId: org.id, campanha: metaId, moeda: org.moeda, fuso: org.fuso, teto: 0, slug }}
+              rotulo="Trocar nome"
+              variante="fantasma"
+              icone={<IconeLapis tamanho={16} />}
+              className="min-h-9 px-2.5"
+              pedido={{ tipo: "nome", objeto: "campanha", alvo: metaId, nome: anuncios[0].campaign_name ?? "" }}
+            />
+          ) : null
+        }
         sobrancelha={
           <Link href={rotaOrg(slug, "/campanhas")} className="inline-flex items-center gap-1 normal-case tracking-normal text-accent-text">
             <IconeVoltar tamanho={14} /> Campanhas

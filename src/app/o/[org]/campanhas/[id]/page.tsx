@@ -4,7 +4,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AtualizarSozinho } from "@/components/AtualizarSozinho";
 import { Formulario } from "@/components/Formulario";
-import { IconeChevron, IconeExterno, IconeSeta, IconeVoltar } from "@/components/Icones";
+import { IconeExterno, IconeLapis, IconeSeta, IconeVoltar } from "@/components/Icones";
 import { Aviso, BotaoLink, Campo, Cartao, classeAreaTexto, corAnuncio, Etiqueta, MiniaturaCriativo, Selecao, Tabela, Titulo } from "@/components/ui";
 import { exigirGestao, temPapel } from "@/lib/auth/sessao";
 import { carregarMetas } from "@/lib/campanhas/metas";
@@ -29,7 +29,7 @@ import { TIPOS_PUBLICO, type Publico } from "@/lib/publicos/modelo";
 import { rotaDesempenho, rotaOrg } from "@/lib/rotas";
 import { SITUACAO_CAMPANHA } from "../situacao";
 import { CartaoMetas } from "../CartaoMetas";
-import { GestaoCampanha, LinhaAcao } from "../GestaoCampanha";
+import { GestaoCampanha, LinhaAcao, Recolhido } from "../GestaoCampanha";
 import { BotaoGestao, type ContextoGestao } from "../AcoesEstrutura";
 import { CampanhaExterna } from "./CampanhaExterna";
 import { CamposOrcamento } from "./CamposOrcamento";
@@ -106,6 +106,8 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
       <input type="hidden" name="id" value={id} />
     </>
   );
+  // Formulários de um criativo: o "id" é o do criativo (com o da campanha junto, o FormData.get pegaria o primeiro).
+  const soOrg = <input type="hidden" name="organizacao_id" value={org.id} />;
   const orcamento = r.tipo_orcamento === "total" ? `${moeda(Number(r.verba_total), org.moeda)} no total` : `${moeda(Number(r.verba_diaria), org.moeda)}/dia`;
   // Excluir na Meta antes da primeira ativação (montou errado, como o evento de otimização, que a Meta não deixa
   // trocar depois de publicado): sai da Meta e da plataforma, para montar de novo.
@@ -138,7 +140,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
   const formCriativo = (x: (typeof lista)[number], i: number) => (
     <div key={x.id} className="grid gap-4 border-t border-line pt-5 sm:grid-cols-[140px_1fr]">
       <div className="flex flex-col gap-1">
-        <MiniaturaCriativo src={previa.get(x.arquivo_path)} tipo={x.tipo} cor={corAnuncio(i)} controles className="w-full" />
+        <MiniaturaCriativo src={previa.get(x.arquivo_path)} tipo={x.tipo} cor={corAnuncio(i)} controles natural className="w-full self-start" />
         {c.status !== "rascunho" && <span className={`text-xs ${x.status === "erro" ? "text-err" : "text-ink-2"}`}>{x.erro ?? SITUACAO_CRIATIVO[x.status]}</span>}
       </div>
       <div className="flex flex-col gap-2">
@@ -148,7 +150,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
           </p>
         )}
         <Formulario acao={salvarCriativo} rotulo="Salvar anúncio" variante="secundario" className="grid gap-2">
-          {hidden}
+          {soOrg}
           <input type="hidden" name="id" value={x.id} />
           <Campo rotulo={`Anúncio ${i + 1}: nome`} name="nome" defaultValue={x.nome} required />
           <label className="flex flex-col gap-1 text-sm">
@@ -177,12 +179,12 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
         <div className="flex flex-wrap gap-2">
           {lista.length > 1 && !x.substitui_criativo_id && (
             <Formulario acao={copiarTextosParaTodos} rotulo="Usar este texto em todos" variante="fantasma" confirmar="Copiar texto, título e botão deste anúncio para todos os outros?">
-              {hidden}
+              {soOrg}
               <input type="hidden" name="id" value={x.id} />
             </Formulario>
           )}
           <Formulario acao={removerCriativo} rotulo={x.substitui_criativo_id ? "Desistir da edição" : "Remover"} variante="perigo" confirmar={`Remover “${x.nome}”?`}>
-            {hidden}
+            {soOrg}
             <input type="hidden" name="id" value={x.id} />
           </Formulario>
         </div>
@@ -192,7 +194,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
   const leituraCriativo = (x: (typeof lista)[number], i: number) => (
     <div key={x.id} className="grid gap-4 border-t border-line pt-5 first:border-t-0 first:pt-0 sm:grid-cols-[96px_1fr]">
       <div className="flex flex-col gap-1">
-        <MiniaturaCriativo src={previa.get(x.arquivo_path)} tipo={x.tipo} cor={corAnuncio(i)} controles className="w-full" />
+        <MiniaturaCriativo src={previa.get(x.arquivo_path)} tipo={x.tipo} cor={corAnuncio(i)} controles natural className="w-full self-start" />
         {c.status !== "rascunho" && x.status !== "criado" && <span className={`text-xs ${x.status === "erro" ? "text-err" : "text-ink-2"}`}>{x.erro ?? SITUACAO_CRIATIVO[x.status]}</span>}
       </div>
       <div className="flex flex-col gap-1 text-sm">
@@ -312,20 +314,25 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
     </p>
   );
   const detalhesFechados = (conteudo: ReactNode) => (
-    <details className="group/detalhes overflow-hidden rounded-lg border border-line bg-surface shadow-card">
-      <summary className="flex min-h-14 cursor-pointer list-none items-center justify-between gap-3 px-5 py-4 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
-        <span>
-          <span className="block text-lg font-[550] text-ink">Detalhes técnicos</span>
-          <span className="block text-sm text-ink-2">O registro do que o sistema enviou à Meta.</span>
-        </span>
-        <IconeChevron tamanho={20} className="shrink-0 text-ink-3 transition-transform group-open/detalhes:rotate-180" />
-      </summary>
-      <div className="flex flex-col gap-6 border-t border-line p-5 text-sm">{conteudo}</div>
-    </details>
+    <Recolhido titulo="Detalhes técnicos" resumo="O registro do que o sistema enviou à Meta.">
+      <div className="flex flex-col gap-6 text-sm">{conteudo}</div>
+    </Recolhido>
   );
-
+  const podeRenomear = gestor && c.status === "ativa" && !!c.meta_campaign_id && publicacao?.status === "ativa" && ctxGestao;
   const titulo = (
     <Titulo
+      aoLado={
+        podeRenomear && ctxGestao ? (
+          <BotaoGestao
+            ctx={ctxGestao}
+            rotulo="Trocar nome"
+            variante="fantasma"
+            icone={<IconeLapis tamanho={16} />}
+            className="min-h-9 px-2.5"
+            pedido={{ tipo: "nome", objeto: "campanha", alvo: c.meta_campaign_id!, nome: c.nome }}
+          />
+        ) : null
+      }
       sobrancelha={
         <Link href={rotaOrg(slug, "/campanhas")} className="inline-flex items-center gap-1 normal-case tracking-normal text-accent-text">
           <IconeVoltar tamanho={14} /> Campanhas
@@ -350,45 +357,42 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
   // ── Campanha no ar: gestão do dia a dia ──
   if (c.status === "ativa" && c.meta_campaign_id) {
     const publicados = lista.filter((x) => x.status === "criado");
-    const cartaoNovos = aceitaNovos && (
+    const cartaoNovos = aceitaNovos && pendentes.length > 0 && (
       <Cartao
-        titulo={<span id="novos">Anúncios novos e edições</span>}
-        descricao="Envie arquivos para criar anúncios novos, ou clique em “Editar” num anúncio acima. Quando estiverem prontos, publique: cada um entra em todos os públicos no ar, depois da análise da Meta."
+        titulo={<span id="novos">Anúncios novos</span>}
+        descricao="Escreva o texto de cada um e publique. Cada anúncio novo entra em todos os públicos no ar da campanha, depois da análise da Meta."
       >
         <div className="flex flex-col gap-5">
-          <EnviarArquivos orgId={org.id} campanhaId={id} />
           {pendentes.map((x) => formCriativo(x, lista.indexOf(x)))}
-          {pendentes.length > 0 && (
-            <div className="flex flex-col gap-4 border-t border-line pt-5 text-sm">
-              {criandoNovos && <AtualizarSozinho />}
-              {criandoNovos ? (
-                <Aviso>Criando na Meta. Esta página se atualiza sozinha; vídeos novos podem levar alguns minutos para a Meta processar.</Aviso>
-              ) : problemasNovos.length ? (
-                <Aviso tom="alerta">
-                  <div className="font-medium">Antes de publicar, falta resolver:</div>
-                  <ul className="mt-1 list-disc pl-5">
-                    {problemasNovos.map((p, i) => (
-                      <li key={i}>{p.texto}</li>
-                    ))}
-                  </ul>
-                </Aviso>
-              ) : (
-                <Formulario acao={publicarNovos} rotulo="Publicar" variante="peso" className="flex flex-col gap-3 rounded-lg border border-line bg-surface-2 p-4">
-                  {hidden}
-                  <div className="font-[550] text-ink">Publicar {pendentes.length === 1 ? "1 anúncio" : `${pendentes.length} anúncios`}</div>
-                  <ul className="list-disc pl-5">
-                    {pendentes.map((x) => (
-                      <li key={x.id}>
-                        {x.nome}
-                        {x.substitui_criativo_id ? ` (substitui “${nomePorId.get(x.substitui_criativo_id) ?? "anúncio anterior"}”, que será pausado)` : " (novo)"}
-                      </li>
-                    ))}
-                  </ul>
-                  <Campo rotulo="Digite PUBLICAR para confirmar" name="confirmacao" autoComplete="off" required />
-                </Formulario>
-              )}
-            </div>
-          )}
+          <div className="flex flex-col gap-4 border-t border-line pt-5 text-sm">
+            {criandoNovos && <AtualizarSozinho />}
+            {criandoNovos ? (
+              <Aviso>Criando na Meta. Esta página se atualiza sozinha; vídeos novos podem levar alguns minutos para a Meta processar.</Aviso>
+            ) : problemasNovos.length ? (
+              <Aviso tom="alerta">
+                <div className="font-medium">Antes de publicar, falta resolver:</div>
+                <ul className="mt-1 list-disc pl-5">
+                  {problemasNovos.map((p, i) => (
+                    <li key={i}>{p.texto}</li>
+                  ))}
+                </ul>
+              </Aviso>
+            ) : (
+              <Formulario acao={publicarNovos} rotulo="Publicar" variante="peso" className="flex flex-col gap-3 rounded-lg border border-line bg-surface-2 p-4">
+                {hidden}
+                <div className="font-[550] text-ink">Publicar {pendentes.length === 1 ? "1 anúncio" : `${pendentes.length} anúncios`}</div>
+                <ul className="list-disc pl-5">
+                  {pendentes.map((x) => (
+                    <li key={x.id}>
+                      {x.nome}
+                      {x.substitui_criativo_id ? ` (substitui “${nomePorId.get(x.substitui_criativo_id) ?? "anúncio anterior"}”, que será pausado)` : " (novo)"}
+                    </li>
+                  ))}
+                </ul>
+                <Campo rotulo="Digite PUBLICAR para confirmar" name="confirmacao" autoComplete="off" required />
+              </Formulario>
+            )}
+          </div>
         </div>
       </Cartao>
     );
@@ -406,7 +410,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
             rotaConfiguracoes={rotaOrg(slug, "/configuracoes")}
             rotaBalanco={`${rotaDesempenho(slug, c.meta_campaign_id)}?aba=balanco`}
             linkGerenciador={linkGerenciador}
-            montadaAqui={aceitaNovos ? { id } : null}
+            montadaAqui={aceitaNovos ? { id, destino: String(r.url_destino ?? "") } : null}
             meio={
               <>
                 {cartaoNovos}
@@ -700,7 +704,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
         )}
 
         {gestor && (
-          <Cartao titulo="Outras ações" descricao="Menos usadas.">
+          <Recolhido titulo="Outras ações" resumo={c.meta_campaign_id ? "Duplicar e excluir." : "Duplicar e excluir o rascunho."}>
             <ul className="flex flex-col divide-y divide-line">
               {linhaDuplicar}
               {excluirNaMeta && (
@@ -720,7 +724,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
                 </LinhaAcao>
               )}
             </ul>
-          </Cartao>
+          </Recolhido>
         )}
 
         {registro && detalhesFechados(registro)}

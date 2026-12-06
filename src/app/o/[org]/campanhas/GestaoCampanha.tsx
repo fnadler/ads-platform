@@ -2,17 +2,18 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { Formulario } from "@/components/Formulario";
-import { IconeChevron, IconeExterno, IconeMais } from "@/components/Icones";
-import { Aviso, BotaoLink, Cartao, corAnuncio, Etiqueta, Indicador, Indicadores, MiniaturaCriativo, type Tom } from "@/components/ui";
+import { IconeChevron, IconeExterno } from "@/components/Icones";
+import { Aviso, Cartao, corAnuncio, Etiqueta, Indicador, Indicadores, type Tom } from "@/components/ui";
 import { orcamentosDaCampanha, paraCampoLocal, podePausar, podeReativar, removido, semGasto, textoPublico, type EstruturaCampanha, type EstruturaConjunto, type Orcamento } from "@/lib/campanhas/gestao";
 import { idsPorNome, opcoesDePublico } from "@/lib/campanhas/opcoesPublico";
 import { ROTULO_VEICULACAO, veiculacaoPelosAnuncios, type Veiculacao } from "@/lib/campanhas/veiculacao";
 import { dataHora, moeda } from "@/lib/formato";
 import { sincronizarConta } from "@/lib/jobs/acoes";
 import { BUCKET_CRIATIVOS } from "@/lib/meta/sincronizacao";
-import { prepararEdicao } from "@/lib/publicacao/acoes";
-import { EVENTOS } from "@/lib/publicacao/modelo";
-import { BotaoGestao, type ContextoGestao } from "./AcoesEstrutura";
+import { BUCKET_UPLOADS } from "@/lib/publicacao/job";
+import { CHAMADAS, EVENTOS, nomeDaEdicao } from "@/lib/publicacao/modelo";
+import { BotaoGestao, MenuAcoes, type ContextoGestao, type ItemMenu } from "./AcoesEstrutura";
+import { AdicionarAnuncio, EditarAnuncio, VerAnuncio, type CriativoEditavel, type Peca } from "./PecasAnuncio";
 
 // Gerenciar › campanha no ar, para as duas origens (montada aqui ou criada no Gerenciador). A tela segue o uso:
 //   1. Resumo: está no ar? quanto gasta, quanto já gastou, até quando, e o que precisa de atenção. As ações de todo
@@ -65,19 +66,6 @@ const FRASE_VEICULACAO: Record<Veiculacao, string> = {
 
 const somarGasto = (linhas: Array<{ gasto: number | string }> | null) => (linhas ?? []).reduce((s, l) => s + Number(l.gasto), 0);
 
-/** Ações raras de um item: um botão discreto que abre as opções ali mesmo, sem esconder que elas existem. */
-function MaisAcoes({ children, rotulo = "Mais ações" }: { children: ReactNode; rotulo?: string }) {
-  return (
-    <details className="group/mais">
-      <summary className="inline-flex min-h-11 cursor-pointer list-none items-center gap-1.5 rounded-md px-3 text-sm font-[550] text-ink-2 hover:bg-surface-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
-        {rotulo}
-        <IconeChevron tamanho={16} className="transition-transform group-open/mais:rotate-180" />
-      </summary>
-      <div className="mt-2 flex flex-wrap gap-2 rounded-md bg-surface-2 p-2">{children}</div>
-    </details>
-  );
-}
-
 /** Uma linha de “Outras ações”: o que é, o que faz e o botão. */
 export function LinhaAcao({ titulo, texto, children }: { titulo: string; texto: ReactNode; children: ReactNode }) {
   return (
@@ -88,6 +76,22 @@ export function LinhaAcao({ titulo, texto, children }: { titulo: string; texto: 
       </div>
       <div className="shrink-0">{children}</div>
     </li>
+  );
+}
+
+/** Cartão que começa fechado: o título e uma linha do que tem dentro ficam à vista; o conteúdo abre ali mesmo. */
+export function Recolhido({ titulo, resumo, children }: { titulo: string; resumo: string; children: ReactNode }) {
+  return (
+    <details className="group/recolhido overflow-hidden rounded-lg border border-line bg-surface shadow-card">
+      <summary className="flex min-h-14 cursor-pointer list-none items-center justify-between gap-3 px-5 py-4 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
+        <span>
+          <span className="block text-lg font-[550] text-ink">{titulo}</span>
+          <span className="block text-sm text-ink-2">{resumo}</span>
+        </span>
+        <IconeChevron tamanho={20} className="shrink-0 text-ink-3 transition-transform group-open/recolhido:rotate-180" />
+      </summary>
+      <div className="border-t border-line p-5">{children}</div>
+    </details>
   );
 }
 
@@ -105,7 +109,7 @@ function MotivosRevisao({ motivos, reprovado, editavel }: { motivos: string[]; r
       </ul>
       <p className="mt-1.5 text-ink-2">
         {editavel
-          ? "Para corrigir, clique em “Editar” neste anúncio: a versão nova passa por nova análise, e esta é pausada quando ela entrar no ar."
+          ? "Para corrigir, clique em “Editar” neste anúncio e mude o que a Meta apontou. A versão nova passa por nova análise."
           : "Corrija o anúncio (texto, imagem ou página de destino) e ele volta para análise. Se achar que a Meta errou, peça nova análise na Central de Qualidade da Conta."}
       </p>
     </div>
@@ -185,21 +189,41 @@ async function historicoDePausas(supabase: SupabaseClient, orgId: string, metaCa
     }));
 }
 
-/** Edição possível de cada anúncio montado aqui: anúncio da Meta → criativo (só os publicados, sem edição pendente). */
-async function edicoesPossiveis(supabase: SupabaseClient, campanhaId: string) {
-  const { data: criativos } = await supabase.from("criativos_assistente").select("id, status, substitui_criativo_id").eq("campanha_id", campanhaId);
-  const lista = criativos ?? [];
-  const daCampanha = new Set(lista.map((c) => c.id));
+interface CriativoMontado {
+  id: string;
+  nome: string;
+  texto: string;
+  titulo: string;
+  chamada: string;
+  url_destino: string | null;
+  tipo: "video" | "imagem";
+  arquivo_path: string;
+  status: string;
+}
+
+/** Montada aqui: anúncio da Meta → criativo (a mídia enviada, que toca na janela, e os textos para editar). */
+async function criativosDosAnuncios(supabase: SupabaseClient, campanhaId: string) {
+  const { data: criativos } = await supabase
+    .from("criativos_assistente")
+    .select("id, nome, texto, titulo, chamada, url_destino, tipo, arquivo_path, status")
+    .eq("campanha_id", campanhaId);
+  const lista = (criativos ?? []) as CriativoMontado[];
+  const porId = new Map(lista.map((c) => [c.id, c]));
   const { data: anuncios } = lista.length
-    ? await supabase.from("anuncios_assistente").select("meta_ad_id, criativo_id").in("criativo_id", [...daCampanha]).not("meta_ad_id", "is", null)
+    ? await supabase.from("anuncios_assistente").select("meta_ad_id, criativo_id").in("criativo_id", [...porId.keys()]).not("meta_ad_id", "is", null)
     : { data: [] as Array<{ meta_ad_id: string | null; criativo_id: string }> };
-  const comEdicaoPendente = new Set(lista.filter((c) => c.substitui_criativo_id && c.status !== "criado").map((c) => c.substitui_criativo_id));
-  const publicados = new Set(lista.filter((c) => c.status === "criado").map((c) => c.id));
-  const mapa = new Map<string, string>();
+  const porAnuncio = new Map<string, CriativoMontado>();
   for (const a of anuncios ?? []) {
-    if (a.meta_ad_id && daCampanha.has(a.criativo_id) && publicados.has(a.criativo_id) && !comEdicaoPendente.has(a.criativo_id)) mapa.set(a.meta_ad_id, a.criativo_id);
+    const c = porId.get(a.criativo_id);
+    if (a.meta_ad_id && c) porAnuncio.set(a.meta_ad_id, c);
   }
-  return mapa;
+  const caminhos = [...new Set(lista.map((c) => c.arquivo_path))];
+  const urls = new Map<string, string>();
+  if (caminhos.length) {
+    const { data: assinadas } = await supabase.storage.from(BUCKET_UPLOADS).createSignedUrls(caminhos, 3600);
+    for (const x of assinadas ?? []) if (x.path && x.signedUrl) urls.set(x.path, x.signedUrl);
+  }
+  return { porAnuncio, urls, nomes: lista.map((c) => c.nome) };
 }
 
 export async function GestaoCampanha({
@@ -227,7 +251,7 @@ export async function GestaoCampanha({
   rotaBalanco: string;
   linkGerenciador: string | null;
   /** Campanha montada aqui e já ativada: aceita anúncios novos e edição de anúncio (#novos fica no meio). */
-  montadaAqui: { id: string } | null;
+  montadaAqui: { id: string; destino: string } | null;
   /** Entre os anúncios e as outras ações (anúncios novos e edições, metas). */
   meio?: ReactNode;
   /** Linhas a mais em “Outras ações” (ex.: duplicar). */
@@ -250,7 +274,7 @@ export async function GestaoCampanha({
       .order("nome"),
     supabase
       .from("meta_anuncios")
-      .select("ad_id, nome, adset_id, adset_name, account_id, status, motivos_revisao, imagem_path")
+      .select("ad_id, nome, adset_id, adset_name, account_id, status, motivos_revisao, imagem_path, texto, titulo, chamada")
       .eq("organizacao_id", org.id)
       .eq("campaign_id", metaCampaignId)
       .order("nome"),
@@ -349,14 +373,13 @@ export async function GestaoCampanha({
   const destinos = agir && orcamentos.length ? await outrosOrcamentos(supabase, org.id, metaCampaignId) : [];
 
   // Montada aqui: trocar público dos conjuntos e editar anúncios publicados.
-  const [opcoes, { data: montados }, edicoes] =
-    montadaAqui && agir
-      ? await Promise.all([
-          opcoesDePublico(supabase, org.id),
-          supabase.from("conjuntos_assistente").select("meta_adset_id, publico_id").eq("campanha_id", montadaAqui.id),
-          edicoesPossiveis(supabase, montadaAqui.id),
-        ])
-      : [[], { data: [] as Array<{ meta_adset_id: string | null; publico_id: string | null }> }, new Map<string, string>()];
+  const [opcoes, { data: montados }, montagem] = montadaAqui
+    ? await Promise.all([
+        agir ? opcoesDePublico(supabase, org.id) : Promise.resolve([]),
+        supabase.from("conjuntos_assistente").select("meta_adset_id, publico_id").eq("campanha_id", montadaAqui.id),
+        criativosDosAnuncios(supabase, montadaAqui.id),
+      ])
+    : [[], { data: [] as Array<{ meta_adset_id: string | null; publico_id: string | null }> }, null];
   const publicoDe = new Map((montados ?? []).map((m) => [m.meta_adset_id, m.publico_id] as const));
 
   // Miniaturas dos anúncios (URL assinada de 1 h).
@@ -367,6 +390,26 @@ export async function GestaoCampanha({
     for (const a of assinadas ?? []) if (a.path && a.signedUrl) urls.set(a.path, a.signedUrl);
   }
   const cor = new Map(anuncios.map((a, i) => [a.ad_id, corAnuncio(i)]));
+  const rotuloChamada = (k: string | null | undefined) => (k ? ((CHAMADAS as Record<string, string>)[k] ?? k) : null);
+  const pecaDe = (a: (typeof anuncios)[number]): Peca => {
+    const cr = montagem?.porAnuncio.get(a.ad_id);
+    const arquivo = cr ? montagem?.urls.get(cr.arquivo_path) : null;
+    const lida = a.imagem_path ? urls.get(a.imagem_path) : null;
+    return {
+      nome: a.nome ?? a.ad_id,
+      cor: cor.get(a.ad_id),
+      imagem: cr?.tipo === "imagem" ? (arquivo ?? lida) : lida,
+      video: cr?.tipo === "video" ? arquivo : null,
+      texto: a.texto ?? cr?.texto,
+      titulo: a.titulo ?? cr?.titulo,
+      chamada: rotuloChamada(a.chamada ?? cr?.chamada),
+    };
+  };
+  const editavelDe = (a: (typeof anuncios)[number]): CriativoEditavel | null => {
+    const cr = montagem?.porAnuncio.get(a.ad_id);
+    if (!agir || !montadaAqui || !cr || cr.status !== "criado") return null;
+    return { id: cr.id, nome: nomeDaEdicao(cr.nome, montagem?.nomes ?? []), nomeAtual: cr.nome, texto: cr.texto, titulo: cr.titulo, chamada: cr.chamada, url_destino: cr.url_destino };
+  };
 
   const vivos = conjuntos.filter((j) => !removido(j.effective_status));
   const removidos = conjuntos.filter((j) => removido(j.effective_status));
@@ -460,18 +503,17 @@ export async function GestaoCampanha({
   const linhaAnuncio = (a: (typeof anuncios)[number], vivosNoConjunto: typeof anuncios) => {
     const sa = situacao(a.status, null);
     const outros = vivosNoConjunto.filter((x) => x.ad_id !== a.ad_id && podePausar(x.status)).length;
-    const criativo = edicoes.get(a.ad_id);
-    const raras = agir && (
-      <>
-        <BotaoGestao ctx={ctx} rotulo="Trocar nome" pedido={{ tipo: "nome", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? "" }} />
-        {vivosNoConjunto.length > 1 && (
-          <BotaoGestao ctx={ctx} rotulo="Excluir anúncio" variante="perigo" pedido={{ tipo: "excluir", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? a.ad_id, semGasto: false }} />
-        )}
-      </>
-    );
+    const peca = pecaDe(a);
+    const editavel = editavelDe(a);
+    const raras: ItemMenu[] = [
+      { rotulo: "Trocar nome", pedido: { tipo: "nome", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? "" } },
+      ...(vivosNoConjunto.length > 1
+        ? [{ rotulo: "Excluir anúncio", perigo: true, pedido: { tipo: "excluir", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? a.ad_id, semGasto: false } } satisfies ItemMenu]
+        : []),
+    ];
     return (
       <li key={a.ad_id} className="flex gap-3 py-3.5 sm:gap-4">
-        <MiniaturaCriativo src={a.imagem_path ? urls.get(a.imagem_path) : null} cor={cor.get(a.ad_id)} className="w-10 sm:w-12" />
+        <VerAnuncio peca={peca} className="w-12 sm:w-16" />
         <div className="flex min-w-0 flex-1 flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -479,13 +521,8 @@ export async function GestaoCampanha({
               <Etiqueta tom={sa.tom}>{sa.rotulo}</Etiqueta>
             </div>
             {agir && (
-              <div className="flex flex-wrap items-start gap-2">
-                {criativo && (
-                  <Formulario acao={prepararEdicao} rotulo="Editar" variante="secundario" className="flex flex-col gap-2">
-                    <input type="hidden" name="organizacao_id" value={org.id} />
-                    <input type="hidden" name="id" value={criativo} />
-                  </Formulario>
-                )}
+              <div className="flex flex-wrap items-center gap-2">
+                {editavel && <EditarAnuncio orgId={org.id} criativo={editavel} peca={peca} chamadas={CHAMADAS} destinoDaCampanha={montadaAqui?.destino ?? ""} />}
                 {podeReativar(a.status) ? (
                   <BotaoGestao ctx={ctx} rotulo="Reativar" variante="peso" pedido={{ tipo: "situacao", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? a.ad_id, acao: "reativar", outrosNoAr: outros }} />
                 ) : (
@@ -493,11 +530,11 @@ export async function GestaoCampanha({
                     <BotaoGestao ctx={ctx} rotulo="Pausar" pedido={{ tipo: "situacao", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? a.ad_id, acao: "pausar", outrosNoAr: outros }} />
                   )
                 )}
-                <MaisAcoes>{raras}</MaisAcoes>
+                <MenuAcoes ctx={ctx} itens={raras} rotulo="Mais" />
               </div>
             )}
           </div>
-          {!!a.motivos_revisao?.length && <MotivosRevisao motivos={a.motivos_revisao} reprovado={a.status === "DISAPPROVED"} editavel={!!criativo} />}
+          {!!a.motivos_revisao?.length && <MotivosRevisao motivos={a.motivos_revisao} reprovado={a.status === "DISAPPROVED"} editavel={!!editavel} />}
         </div>
       </li>
     );
@@ -537,51 +574,68 @@ export async function GestaoCampanha({
               {j.status === "PAUSED" && (
                 <BotaoGestao ctx={ctx} rotulo="Reativar público" variante="peso" pedido={{ tipo: "situacao", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, acao: "reativar", outrosNoAr }} />
               )}
-              <MaisAcoes>
-                {publicoDe.has(j.adset_id) && (
-                  <BotaoGestao
-                    ctx={ctx}
-                    rotulo="Trocar público"
-                    pedido={{
-                      tipo: "publico",
-                      alvo: j.adset_id,
-                      nome: j.nome ?? j.adset_id,
-                      opcoes,
-                      atual: publicoDe.get(j.adset_id) ?? "rapido",
-                      excluidos: idsPorNome(opcoes, (j.publico as { excluidos?: string[] }).excluidos),
-                    }}
-                  />
-                )}
-                {j.otimizacao === "OFFSITE_CONVERSIONS" && vivosNoConjunto.length > 0 && (
-                  <BotaoGestao
-                    ctx={ctx}
-                    rotulo="Trocar o que a Meta busca"
-                    pedido={{
-                      tipo: "evento",
-                      alvo: j.adset_id,
-                      nome: j.nome ?? j.adset_id,
-                      atual: j.evento,
-                      anuncios: vivosNoConjunto.length,
-                      ligado: j.status === "ACTIVE",
-                      orcamentoTotal: Number(j.orcamento_total) > 0,
-                    }}
-                  />
-                )}
-                {varios && (
-                  <BotaoGestao
-                    ctx={ctx}
-                    rotulo={j.fim ? "Mudar data de fim" : "Pôr data de fim"}
-                    pedido={{ tipo: "fim", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, atual: paraCampoLocal(j.fim, org.fuso), conjuntos: 1, total: totalDoConjunto }}
-                  />
-                )}
-                {!varios && j.status === "ACTIVE" && (
-                  <BotaoGestao ctx={ctx} rotulo="Pausar só este público" pedido={{ tipo: "situacao", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, acao: "pausar", outrosNoAr }} />
-                )}
-                <BotaoGestao ctx={ctx} rotulo="Trocar nome do conjunto" pedido={{ tipo: "nome", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? "" }} />
-                {varios && (
-                  <BotaoGestao ctx={ctx} rotulo="Excluir público" variante="perigo" pedido={{ tipo: "excluir", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, semGasto: false }} />
-                )}
-              </MaisAcoes>
+              <MenuAcoes
+                ctx={ctx}
+                itens={[
+                  ...(publicoDe.has(j.adset_id)
+                    ? [
+                        {
+                          rotulo: "Trocar público",
+                          pedido: {
+                            tipo: "publico",
+                            alvo: j.adset_id,
+                            nome: j.nome ?? j.adset_id,
+                            opcoes,
+                            atual: publicoDe.get(j.adset_id) ?? "rapido",
+                            excluidos: idsPorNome(opcoes, (j.publico as { excluidos?: string[] }).excluidos),
+                          },
+                        } satisfies ItemMenu,
+                      ]
+                    : []),
+                  ...(j.otimizacao === "OFFSITE_CONVERSIONS" && vivosNoConjunto.length > 0
+                    ? [
+                        {
+                          rotulo: "Trocar o que a Meta busca",
+                          pedido: {
+                            tipo: "evento",
+                            alvo: j.adset_id,
+                            nome: j.nome ?? j.adset_id,
+                            atual: j.evento,
+                            anuncios: vivosNoConjunto.length,
+                            ligado: j.status === "ACTIVE",
+                            orcamentoTotal: Number(j.orcamento_total) > 0,
+                          },
+                        } satisfies ItemMenu,
+                      ]
+                    : []),
+                  ...(varios
+                    ? [
+                        {
+                          rotulo: j.fim ? "Mudar data de fim deste público" : "Pôr data de fim neste público",
+                          pedido: { tipo: "fim", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, atual: paraCampoLocal(j.fim, org.fuso), conjuntos: 1, total: totalDoConjunto },
+                        } satisfies ItemMenu,
+                      ]
+                    : []),
+                  ...(!varios && j.status === "ACTIVE"
+                    ? [
+                        {
+                          rotulo: "Pausar só este público",
+                          pedido: { tipo: "situacao", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, acao: "pausar", outrosNoAr },
+                        } satisfies ItemMenu,
+                      ]
+                    : []),
+                  { rotulo: "Trocar nome do conjunto", pedido: { tipo: "nome", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? "" } },
+                  ...(varios
+                    ? [
+                        {
+                          rotulo: "Excluir público",
+                          perigo: true,
+                          pedido: { tipo: "excluir", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, semGasto: false },
+                        } satisfies ItemMenu,
+                      ]
+                    : []),
+                ]}
+              />
             </div>
           )}
         </div>
@@ -604,13 +658,7 @@ export async function GestaoCampanha({
     <Cartao
       titulo={<span id="anuncios">Anúncios</span>}
       descricao={`Como estão na Meta agora (lido em ${dataHora(c.lido_em, org.fuso)}). O que você muda aqui vale na hora na Meta.`}
-      acoes={
-        montadaAqui && agir ? (
-          <BotaoLink href="#novos" variante="peso">
-            <IconeMais tamanho={16} /> Adicionar anúncio
-          </BotaoLink>
-        ) : null
-      }
+      acoes={montadaAqui && agir ? <AdicionarAnuncio orgId={org.id} campanhaId={montadaAqui.id} /> : null}
     >
       <div className="flex flex-col text-sm">
         {blocos.length ? blocos : <p className="text-ink-2">Nenhum público no ar nesta campanha.</p>}
@@ -636,20 +684,15 @@ export async function GestaoCampanha({
     </Cartao>
   );
 
-  // ── 4. Outras ações (menos usadas) ──
-  const temOutras = agir || !!outrasAcoes;
+  // ── 4. Outras ações (menos usadas, recolhidas) ──
+  const temOutras = agir || !!outrasAcoes || !!linkGerenciador;
   const cartaoOutras = temOutras && (
-    <Cartao titulo="Outras ações" descricao="Menos usadas. Cada uma mostra o que vai acontecer na Meta antes de mudar qualquer coisa.">
+    <Recolhido titulo="Outras ações" resumo="Duplicar, passar verba para outra campanha, abrir no Gerenciador e excluir.">
       <ul className="flex flex-col divide-y divide-line">
         {outrasAcoes}
         {agir && orcamentos.length > 0 && (
           <LinhaAcao titulo="Passar verba para outra campanha" texto="Tira verba desta campanha e põe em outra que está no ar, sem mudar o total que você gasta.">
             <BotaoGestao ctx={ctx} rotulo="Passar verba" pedido={{ tipo: "transferir", origens: orcamentos, destinos }} />
-          </LinhaAcao>
-        )}
-        {agir && (
-          <LinhaAcao titulo="Trocar o nome da campanha" texto="O nome aparece no Desempenho e no Gerenciador. Não muda a veiculação.">
-            <BotaoGestao ctx={ctx} rotulo="Trocar nome" pedido={{ tipo: "nome", objeto: "campanha", alvo: c.campaign_id, nome: c.nome ?? "" }} />
           </LinhaAcao>
         )}
         {linkGerenciador && (
@@ -678,21 +721,14 @@ export async function GestaoCampanha({
           </LinhaAcao>
         )}
       </ul>
-    </Cartao>
+    </Recolhido>
   );
 
   // ── 5. Detalhes e histórico (fechado) ──
   const temDetalhes = historico.length > 0 || removidos.length > 0 || !!detalhes || (podeAgir && !!accountId);
   const cartaoDetalhes = temDetalhes && (
-    <details className="group/detalhes overflow-hidden rounded-lg border border-line bg-surface shadow-card">
-      <summary className="flex min-h-14 cursor-pointer list-none items-center justify-between gap-3 px-5 py-4 hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
-        <span>
-          <span className="block text-lg font-[550] text-ink">Detalhes e histórico</span>
-          <span className="block text-sm text-ink-2">Quem pausou e reativou, como a campanha foi montada, o que foi excluído e o registro técnico.</span>
-        </span>
-        <IconeChevron tamanho={20} className="shrink-0 text-ink-3 transition-transform group-open/detalhes:rotate-180" />
-      </summary>
-      <div className="flex flex-col gap-6 border-t border-line p-5 text-sm">
+    <Recolhido titulo="Detalhes e histórico" resumo="Quem pausou e reativou, como a campanha foi montada, o que foi excluído e o registro técnico.">
+      <div className="flex flex-col gap-6 text-sm">
         {historicoPausas}
         {removidos.length > 0 && (
           <div>
@@ -717,7 +753,7 @@ export async function GestaoCampanha({
           </div>
         )}
       </div>
-    </details>
+    </Recolhido>
   );
 
   return (

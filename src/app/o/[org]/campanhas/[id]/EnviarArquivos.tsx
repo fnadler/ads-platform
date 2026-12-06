@@ -11,7 +11,7 @@ import { criarClienteNavegador } from "@/lib/supabase/navegador";
 const ACEITOS = ["video/mp4", "video/quicktime", "image/jpeg", "image/png", "image/webp"];
 const LIMITE = 50 * 1024 * 1024;
 
-export function EnviarArquivos({ orgId, campanhaId }: { orgId: string; campanhaId: string }) {
+export function EnviarArquivos({ orgId, campanhaId, aoTerminar }: { orgId: string; campanhaId: string; /** Depois do envio, com quantos deram certo. */ aoTerminar?: (enviados: number) => void }) {
   const [linhas, setLinhas] = useState<Array<{ nome: string; situacao: string; erro?: boolean }>>([]);
   const [enviando, setEnviando] = useState(false);
 
@@ -22,6 +22,7 @@ export function EnviarArquivos({ orgId, campanhaId }: { orgId: string; campanhaI
     const lista = Array.from(arquivos);
     setLinhas(lista.map((f) => ({ nome: f.name, situacao: "na fila" })));
     const marcar = (i: number, situacao: string, erro = false) => setLinhas((l) => l.map((x, j) => (j === i ? { ...x, situacao, erro } : x)));
+    let enviados = 0;
     for (const [i, f] of lista.entries()) {
       if (!ACEITOS.includes(f.type)) {
         marcar(i, "formato não aceito (use MP4, MOV, JPG, PNG ou WEBP)", true);
@@ -42,11 +43,13 @@ export function EnviarArquivos({ orgId, campanhaId }: { orgId: string; campanhaI
       try {
         await registrarCriativo(orgId, campanhaId, { path, nome: f.name, mime: f.type, tamanho: f.size });
         marcar(i, "pronto");
+        enviados++;
       } catch (e) {
         marcar(i, `falhou: ${(e as Error).message}`, true);
       }
     }
     setEnviando(false);
+    aoTerminar?.(enviados);
   }
 
   return (
