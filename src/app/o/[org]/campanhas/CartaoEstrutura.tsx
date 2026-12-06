@@ -2,7 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import Link from "next/link";
 import { Formulario } from "@/components/Formulario";
 import { Aviso, Cartao, Etiqueta, type Tom } from "@/components/ui";
-import { orcamentosDaCampanha, paraCampoLocal, podePausar, podeReativar, removido, textoPublico, type EstruturaCampanha, type EstruturaConjunto, type Orcamento } from "@/lib/campanhas/gestao";
+import { orcamentosDaCampanha, paraCampoLocal, podePausar, podeReativar, removido, semGasto, textoPublico, type EstruturaCampanha, type EstruturaConjunto, type Orcamento } from "@/lib/campanhas/gestao";
 import { ROTULO_VEICULACAO } from "@/lib/campanhas/veiculacao";
 import { dataHora, moeda } from "@/lib/formato";
 import { sincronizarConta } from "@/lib/jobs/acoes";
@@ -11,7 +11,7 @@ import { BotaoGestao, type ContextoGestao } from "./AcoesEstrutura";
 
 // Gerenciar › campanha › Conjuntos e anúncios: a estrutura como a Meta tem agora (campanha, conjuntos com verba,
 // datas, evento e público, e os anúncios de cada um) e o que dá para fazer em cada nível sem abrir o
-// Gerenciador: pausar e reativar, verba, data de fim, nome e passar verba para outra campanha. Serve às duas
+// Gerenciador: pausar e reativar, verba, data de fim, nome, passar verba para outra campanha e excluir. Serve às duas
 // origens. O que foi excluído ou arquivado aparece no fim, sem ações.
 
 const OTIMIZACAO: Record<string, string> = {
@@ -92,7 +92,7 @@ export async function CartaoEstrutura({
   rotaConfiguracoes,
 }: {
   supabase: SupabaseClient;
-  org: { id: string; moeda: string; fuso: string };
+  org: { id: string; slug: string; moeda: string; fuso: string };
   metaCampaignId: string;
   /** Gestor, com a campanha já ativada (as montadas aqui ativam pela montagem). */
   podeAgir: boolean;
@@ -154,7 +154,7 @@ export async function CartaoEstrutura({
   const gastoCampanha = somarGasto(gastosC);
   const campanhaRemovida = removido(c.effective_status);
   const agir = podeAgir && publicacaoAtiva && !campanhaRemovida;
-  const ctx: ContextoGestao = { orgId: org.id, campanha: metaCampaignId, moeda: org.moeda, fuso: org.fuso, teto: Number(config?.teto_verba_diaria) || 0 };
+  const ctx: ContextoGestao = { orgId: org.id, campanha: metaCampaignId, moeda: org.moeda, fuso: org.fuso, teto: Number(config?.teto_verba_diaria) || 0, slug: org.slug };
   const orcamentos = orcamentosDaCampanha(c, conjuntos, gastoCampanha, gastoJ);
   const daCampanha = orcamentos.find((o) => o.objeto === "campanha") ?? null;
   const destinos = agir && orcamentos.length ? await outrosOrcamentos(supabase, org.id, metaCampaignId) : [];
@@ -226,6 +226,12 @@ export async function CartaoEstrutura({
               )}
               {orcamentos.length > 0 && <BotaoGestao ctx={ctx} rotulo="Passar verba para outra campanha" pedido={{ tipo: "transferir", origens: orcamentos, destinos }} />}
               <BotaoGestao ctx={ctx} rotulo="Trocar nome" variante="fantasma" pedido={{ tipo: "nome", objeto: "campanha", alvo: c.campaign_id, nome: c.nome ?? "" }} />
+              <BotaoGestao
+                ctx={ctx}
+                rotulo="Excluir campanha"
+                variante="perigo"
+                pedido={{ tipo: "excluir", objeto: "campanha", alvo: c.campaign_id, nome: c.nome ?? c.campaign_id, semGasto: semGasto(gastoCampanha) }}
+              />
             </div>
           )}
         </div>
@@ -285,6 +291,9 @@ export async function CartaoEstrutura({
                     pedido={{ tipo: "fim", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, atual: paraCampoLocal(j.fim, org.fuso), conjuntos: 1, total: totalDoConjunto }}
                   />
                   <BotaoGestao ctx={ctx} rotulo="Trocar nome" variante="fantasma" pedido={{ tipo: "nome", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? "" }} />
+                  {vivos.length > 1 && (
+                    <BotaoGestao ctx={ctx} rotulo="Excluir conjunto" variante="perigo" pedido={{ tipo: "excluir", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, semGasto: false }} />
+                  )}
                 </div>
               )}
 
@@ -310,6 +319,9 @@ export async function CartaoEstrutura({
                               )
                             )}
                             <BotaoGestao ctx={ctx} rotulo="Trocar nome" variante="fantasma" pedido={{ tipo: "nome", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? "" }} />
+                            {vivosNoConjunto.length > 1 && (
+                              <BotaoGestao ctx={ctx} rotulo="Excluir" variante="perigo" pedido={{ tipo: "excluir", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? a.ad_id, semGasto: false }} />
+                            )}
                           </div>
                         )}
                       </li>

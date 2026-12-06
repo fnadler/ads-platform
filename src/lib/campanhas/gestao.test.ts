@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   checarFim,
   checarVerba,
+  erroAoExcluir,
   orcamentosDaCampanha,
   paraCampoLocal,
   planoTransferencia,
   resumirPublico,
+  semGasto,
   statusAnuncioDepois,
   textoPublico,
   type EstruturaCampanha,
@@ -140,5 +142,18 @@ describe("datas e público", () => {
     });
     expect(textoPublico(p)).toBe("Brasil · 18–65+ anos · Advantage+ · Interesses: Copa do Mundo FIFA · Exclui: Clientes do funil, Pagantes");
     expect(textoPublico(resumirPublico(null))).toBe("");
+  });
+});
+
+describe("excluir", () => {
+  it("não exclui o último conjunto da campanha nem o último anúncio do conjunto", () => {
+    expect(erroAoExcluir("conjunto", 1)).toMatch(/exclua a campanha/);
+    expect(erroAoExcluir("anuncio", 1)).toMatch(/exclua o conjunto/);
+    expect(erroAoExcluir("anuncio", 2)).toBeNull();
+  });
+  it("gasto abaixo de um centavo conta como nunca gastou", () => {
+    expect(semGasto(0)).toBe(true);
+    expect(semGasto(0.004)).toBe(true);
+    expect(semGasto(1.2)).toBe(false);
   });
 });

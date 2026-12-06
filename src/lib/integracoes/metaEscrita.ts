@@ -3,7 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { ErroLimiteMeta, ErroMeta } from "./meta";
 
 // Escrita na Marketing API. Cria objetos novos (assistente de campanhas) e gerencia os que existem: pausar e
-// reativar campanha, conjunto e anúncio, verba, data de fim e nome (Gerenciar › campanha) — sempre em objeto
+// reativar campanha, conjunto e anúncio, verba, data de fim, nome e exclusão (Gerenciar › campanha) — sempre em objeto
 // que a leitura da conta DA organização trouxe; quem chama confere isso antes. Toda chamada de escrita é
 // registrada em operacoes_meta (sem o token). Erros da Meta viram ErroMeta com a mensagem para o usuário
 // (error_user_title/error_user_msg) quando ela vem.
@@ -131,6 +131,11 @@ export class ClienteMetaEscrita {
   /** Pausa um objeto que o sistema criou. */
   async pausar(objetoId: string) {
     return this.post<{ success?: boolean }>(objetoId, { status: "PAUSED" });
+  }
+
+  /** Exclui campanha, conjunto ou anúncio (a campanha leva junto os conjuntos e os anúncios). Não tem volta. */
+  async excluir(objetoId: string) {
+    return this.post<{ success?: boolean }>(objetoId, { status: "DELETED" });
   }
 
   /** Muda campos de um objeto que o sistema criou (ex.: daily_budget, lifetime_budget). */

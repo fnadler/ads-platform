@@ -277,3 +277,20 @@ export function textoPublico(p: Partial<PublicoResumo>): string {
   if (p.excluidos?.length) partes.push(`Exclui: ${p.excluidos.join(", ")}`);
   return partes.join(" · ");
 }
+
+// ───────────────────────────── Excluir ─────────────────────────────
+
+/** Gasto que conta como “nunca gastou” (arredondamento da leitura). */
+export const semGasto = (gasto: number) => gasto < 0.01;
+
+/**
+ * Pode excluir o conjunto ou o anúncio? O último conjunto vivo da campanha e o último anúncio vivo do conjunto
+ * não: a Meta deixaria a campanha (ou o conjunto) vazia, gastando nada e aparecendo como ativa. Nesse caso,
+ * exclui-se o nível de cima ou pausa-se.
+ */
+export function erroAoExcluir(objeto: "conjunto" | "anuncio", vivosNoMesmoNivel: number): string | null {
+  if (vivosNoMesmoNivel > 1) return null;
+  return objeto === "conjunto"
+    ? "É o único conjunto da campanha: para tirar tudo do ar, exclua a campanha (ou pause o conjunto)."
+    : "É o único anúncio deste conjunto: exclua o conjunto ou pause o anúncio.";
+}

@@ -18,6 +18,7 @@ import { SITUACAO_CAMPANHA } from "../situacao";
 import { CartaoEstrutura } from "../CartaoEstrutura";
 import { CartaoMetas } from "../CartaoMetas";
 import { CartaoVeiculacao } from "../CartaoVeiculacao";
+import { BotaoGestao, type ContextoGestao } from "../AcoesEstrutura";
 import { CampanhaExterna } from "./CampanhaExterna";
 import { CamposOrcamento } from "./CamposOrcamento";
 import { EnviarArquivos } from "./EnviarArquivos";
@@ -47,13 +48,12 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
   ]);
   if (!c) notFound();
   // Depois da primeira ativação, a veiculação real (lida da Meta) é o que vale: no ar, pausada, encerrada.
-  const [{ data: lidos }, { data: publicacao }] =
+  const [{ data: lidos }, { data: publicacao }] = await Promise.all([
     c.status === "ativa" && c.meta_campaign_id
-      ? await Promise.all([
-          supabase.from("meta_anuncios").select("status").eq("organizacao_id", org.id).eq("campaign_id", c.meta_campaign_id),
-          supabase.from("conexoes").select("status").eq("organizacao_id", org.id).eq("tipo", "meta_publicacao").maybeSingle(),
-        ])
-      : [{ data: null }, { data: null }];
+      ? supabase.from("meta_anuncios").select("status").eq("organizacao_id", org.id).eq("campaign_id", c.meta_campaign_id)
+      : Promise.resolve({ data: null as Array<{ status: string | null }> | null }),
+    supabase.from("conexoes").select("status").eq("organizacao_id", org.id).eq("tipo", "meta_publicacao").maybeSingle(),
+  ]);
   // Na Meta, as metas passam para Gerenciar (valem também para campanhas do Gerenciador).
   const metas = c.meta_campaign_id && temPapel(papel, "gestor") ? await carregarMetas(supabase, org.id, c.meta_campaign_id) : null;
   const statusLidos = (lidos ?? []).map((a) => a.status as string | null);
@@ -92,6 +92,24 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
     </>
   );
   const orcamento = r.tipo_orcamento === "total" ? `${moeda(Number(r.verba_total), org.moeda)} no total` : `${moeda(Number(r.verba_diaria), org.moeda)}/dia`;
+  // Excluir na Meta antes da primeira ativação (montou errado, como o evento de otimização, que a Meta não deixa
+  // trocar depois de publicado): sai da Meta e da plataforma, para montar de novo.
+  const excluirNaMeta =
+    gestor && c.meta_campaign_id && publicacao?.status === "ativa" && ["criada", "erro"].includes(c.status) ? (
+      <div className="flex flex-col gap-2 border-t border-line pt-4">
+        <p className="text-sm text-ink-2">
+          Algo saiu errado e não dá para mudar na Meta (como o evento de otimização)? Exclua e monte de novo: como nunca foi ativada, sai da Meta e da plataforma, sem gasto.
+        </p>
+        <div>
+          <BotaoGestao
+            ctx={{ orgId: org.id, campanha: c.meta_campaign_id, moeda: org.moeda, fuso: org.fuso, teto: 0, slug } satisfies ContextoGestao}
+            rotulo="Excluir campanha"
+            variante="perigo"
+            pedido={{ tipo: "excluir", objeto: "campanha", alvo: c.meta_campaign_id, nome: c.nome, semGasto: true }}
+          />
+        </div>
+      </div>
+    ) : null;
   const linkGerenciador =
     c.meta_campaign_id && c.account_id
       ? `https://adsmanager.facebook.com/adsmanager/manage/campaigns?act=${String(c.account_id).replace("act_", "")}&selected_campaign_ids=${c.meta_campaign_id}`
@@ -167,6 +185,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
                   <Campo rotulo="Digite ATIVAR para confirmar" name="confirmacao" autoComplete="off" required />
                 </Formulario>
               )}
+              {c.status === "criada" && excluirNaMeta}
             </div>
           </Cartao>
         )}
@@ -475,6 +494,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
                   </Formulario>
                 )}
               </div>
+              {c.status === "erro" && excluirNaMeta}
               {!c.meta_campaign_id && (
                 <div className="border-t border-line pt-4">
                   <Formulario acao={excluirRascunho} rotulo="Excluir rascunho" variante="perigo" confirmar="Excluir este rascunho e os arquivos enviados?">

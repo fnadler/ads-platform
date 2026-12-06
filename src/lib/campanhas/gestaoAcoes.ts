@@ -2,17 +2,20 @@
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { refresh } from "next/cache";
+import { redirect } from "next/navigation";
 import type { Resultado } from "@/components/Formulario";
 import { acessoOrganizacao } from "@/lib/auth/sessao";
 import { lerSegredo, type SegredoMeta } from "@/lib/conexoes/segredos";
 import { moeda as formatarMoeda } from "@/lib/formato";
 import { ClienteMetaEscrita } from "@/lib/integracoes/metaEscrita";
+import { BUCKET_UPLOADS } from "@/lib/publicacao/job";
 import { horarioComFuso, menorUnidade } from "@/lib/publicacao/modelo";
+import { rotaOrg } from "@/lib/rotas";
 import { criarClienteAdmin } from "@/lib/supabase/admin";
-import { checarFim, checarVerba, planoTransferencia, removido, statusAnuncioDepois, type EstruturaConjunto, type Orcamento, type TipoVerba } from "./gestao";
+import { checarFim, checarVerba, erroAoExcluir, planoTransferencia, removido, semGasto, statusAnuncioDepois, type EstruturaConjunto, type Orcamento, type TipoVerba } from "./gestao";
 
 // Gestão da campanha pela plataforma (Gerenciar › campanha): pausar e reativar conjunto e anúncio, mudar verba,
-// data de fim e nome, e passar verba de uma campanha para outra. Vale para as duas origens (montada aqui ou
+// data de fim e nome, passar verba de uma campanha para outra e excluir campanha, conjunto ou anúncio. Vale para as duas origens (montada aqui ou
 // criada no Gerenciador), sempre em campanha que a leitura da conta DESTA organização trouxe — o objeto
 // pedido precisa estar na estrutura lida (meta_conjuntos, meta_anuncios) e pertencer à campanha. Só gestor,
 // sempre com confirmação na tela, teto de verba da organização, registro em operacoes_meta (o que foi enviado)
@@ -27,11 +30,15 @@ const numero = (v: FormDataEntryValue | null) => {
 const somar = (linhas: Array<{ gasto: number | string }> | null) => (linhas ?? []).reduce((s, l) => s + Number(l.gasto), 0);
 type Admin = ReturnType<typeof criarClienteAdmin>;
 
-async function contexto(orgId: string, metaCampaignId: string) {
+/**
+ * paraExcluir: a campanha montada aqui pode ser excluída antes da primeira ativação (criada pausada, ou com
+ * erro no meio da criação), e mesmo antes da primeira leitura da estrutura — a posse vem do assistente.
+ */
+async function contexto(orgId: string, metaCampaignId: string, { paraExcluir = false } = {}) {
   if (!/^\d+$/.test(metaCampaignId)) throw new Error("Campanha inválida.");
   const { usuario, supabase } = await acessoOrganizacao(orgId, "gestor");
   const admin = criarClienteAdmin();
-  const [{ data: campanha }, { data: conjuntos }, { data: anuncios }, { data: montada }, { data: conexao }, { data: config }, { data: org }] = await Promise.all([
+  const [{ data: lida }, { data: conjuntos }, { data: anuncios }, { data: montada }, { data: conexao }, { data: config }, { data: org }] = await Promise.all([
     admin.from("meta_campanhas").select("account_id, campaign_id, nome, effective_status, orcamento_total, fim").eq("organizacao_id", orgId).eq("campaign_id", metaCampaignId).maybeSingle(),
     admin
       .from("meta_conjuntos")
@@ -39,15 +46,25 @@ async function contexto(orgId: string, metaCampaignId: string) {
       .eq("organizacao_id", orgId)
       .eq("campaign_id", metaCampaignId),
     admin.from("meta_anuncios").select("ad_id, nome, adset_id, status").eq("organizacao_id", orgId).eq("campaign_id", metaCampaignId),
-    admin.from("campanhas_assistente").select("id, status, rascunho, meta_adset_id").eq("organizacao_id", orgId).eq("meta_campaign_id", metaCampaignId).maybeSingle(),
+    admin.from("campanhas_assistente").select("id, nome, status, rascunho, account_id, meta_adset_id").eq("organizacao_id", orgId).eq("meta_campaign_id", metaCampaignId).maybeSingle(),
     admin.from("conexoes").select("id, status").eq("organizacao_id", orgId).eq("tipo", "meta_publicacao").maybeSingle(),
     admin.from("config_publicacao").select("teto_verba_diaria").eq("organizacao_id", orgId).maybeSingle(),
     admin.from("organizacoes").select("moeda, fuso").eq("id", orgId).single(),
   ]);
+  const campanha =
+    lida ??
+    (paraExcluir && montada?.account_id
+      ? { account_id: montada.account_id as string, campaign_id: metaCampaignId, nome: montada.nome as string, effective_status: null, orcamento_total: null, fim: null }
+      : null);
   if (!campanha) throw new Error("A estrutura desta campanha ainda não foi lida da Meta. Peça uma nova leitura e tente de novo em alguns minutos.");
-  if (removido(campanha.effective_status)) throw new Error("Esta campanha foi excluída ou arquivada na Meta.");
+  if (removido(campanha.effective_status)) throw new Error("Esta campanha já foi excluída ou arquivada na Meta.");
   // Montada aqui e ainda não ativada: a primeira ativação liga tudo de uma vez (outro fluxo, na montagem).
-  if (montada && montada.status !== "ativa") throw new Error("Esta campanha ainda não foi ativada. Ative pela montagem antes de gerenciar por aqui.");
+  if (montada && montada.status !== "ativa" && !(paraExcluir && ["criada", "erro"].includes(montada.status)))
+    throw new Error(
+      ["criando", "ativando"].includes(montada.status)
+        ? "A campanha ainda está sendo criada ou ativada na Meta. Espere terminar."
+        : "Esta campanha ainda não foi ativada. Ative pela montagem antes de gerenciar por aqui.",
+    );
   if (!conexao || conexao.status !== "ativa") throw new Error("Falta a conexão de publicação na Meta, com permissão de edição (Configurações → Meta (publicação)).");
   const segredo = await lerSegredo<SegredoMeta>(admin, orgId, conexao.id);
   if (!segredo) throw new Error("Falta a conexão de publicação na Meta, com permissão de edição (Configurações → Meta (publicação)).");
@@ -424,4 +441,75 @@ export async function transferirVerba(_: Resultado, dados: FormData): Promise<Re
   } catch (e) {
     return { erro: mensagem(e) };
   }
+}
+
+// ───────────────────────────── Excluir ─────────────────────────────
+
+/**
+ * Exclui na Meta (não tem volta). Campanha que nunca gastou sai também da plataforma — leitura, metas e, se foi
+ * montada aqui, o rascunho, os criativos e os arquivos — e a pessoa volta para a lista. Com gasto, tudo fica
+ * como histórico (Desempenho, Balanço) e a campanha aparece como Excluída. Conjunto e anúncio ficam no
+ * histórico como excluídos; o último de cada nível não se exclui (exclui-se o de cima).
+ */
+export async function excluir(_: Resultado, dados: FormData): Promise<Resultado> {
+  const objeto = (["campanha", "conjunto", "anuncio"] as const).find((o) => o === dados.get("objeto")) ?? "anuncio";
+  const alvo = String(dados.get("alvo"));
+  const slug = String(dados.get("slug") ?? "");
+  if (String(dados.get("confirmacao") ?? "").trim().toUpperCase() !== "EXCLUIR") return { erro: "Digite EXCLUIR para confirmar." };
+  let voltarParaLista = false;
+  try {
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")), { paraExcluir: objeto === "campanha" });
+    const org = ctx.orgId;
+    const agora = new Date().toISOString();
+
+    if (objeto === "campanha") {
+      if (alvo !== ctx.metaCampaignId) return { erro: "Campanha inválida." };
+      const nunca = ctx.montada && ctx.montada.status !== "ativa";
+      const gasto = nunca ? 0 : somar((await ctx.admin.from("meta_campanha_dia").select("gasto").eq("organizacao_id", org).eq("campaign_id", alvo)).data);
+      await ctx.meta.excluir(alvo);
+      if (semGasto(gasto)) {
+        for (const tabela of ["meta_anuncios", "meta_conjuntos", "meta_campanhas"]) await ctx.admin.from(tabela).delete().eq("organizacao_id", org).eq("campaign_id", alvo);
+        await ctx.admin.from("metas_campanha").delete().eq("organizacao_id", org).eq("meta_campaign_id", alvo);
+        if (ctx.montada) {
+          const { data: arquivos } = await ctx.admin.from("criativos_assistente").select("arquivo_path").eq("campanha_id", ctx.montada.id);
+          await ctx.admin.from("campanhas_assistente").delete().eq("id", ctx.montada.id).eq("organizacao_id", org);
+          if (arquivos?.length) await ctx.admin.storage.from(BUCKET_UPLOADS).remove(arquivos.map((a) => a.arquivo_path));
+        }
+      } else {
+        await ctx.admin.from("meta_campanhas").update({ status: "DELETED", effective_status: "DELETED", lido_em: agora }).eq("organizacao_id", org).eq("campaign_id", alvo);
+        await ctx.admin.from("meta_conjuntos").update({ status: "DELETED", effective_status: "DELETED", lido_em: agora }).eq("organizacao_id", org).eq("campaign_id", alvo);
+        await ctx.admin.from("meta_anuncios").update({ status: "DELETED", atualizado_em: agora }).eq("organizacao_id", org).eq("campaign_id", alvo);
+      }
+      await auditar(ctx, "campanha.excluida", { nome: ctx.campanha.nome, gasto, saiu_da_plataforma: semGasto(gasto) });
+      if (semGasto(gasto)) voltarParaLista = true;
+      else {
+        await refletir(ctx.admin, org, ctx.campanha.account_id);
+        return { mensagem: "Campanha excluída na Meta. O que ela gastou e trouxe continua no Desempenho e no Balanço; na lista, ela aparece como Excluída." };
+      }
+    } else if (objeto === "conjunto") {
+      const c = conjuntoDa(ctx, alvo);
+      const erro = erroAoExcluir("conjunto", ctx.conjuntos.filter((x) => !removido(x.effective_status)).length);
+      if (erro) return { erro };
+      await ctx.meta.excluir(alvo);
+      await ctx.admin.from("meta_conjuntos").update({ status: "DELETED", effective_status: "DELETED", lido_em: agora }).eq("organizacao_id", org).eq("adset_id", alvo);
+      await ctx.admin.from("meta_anuncios").update({ status: "DELETED", atualizado_em: agora }).eq("organizacao_id", org).eq("adset_id", alvo);
+      await auditar(ctx, "conjunto.excluido", { conjunto: alvo, nome: c.nome });
+      await refletir(ctx.admin, org, ctx.campanha.account_id);
+      return { mensagem: `“${c.nome ?? alvo}” foi excluído na Meta, com os anúncios dele. O histórico continua no Desempenho.` };
+    } else {
+      const a = anuncioDa(ctx, alvo);
+      const erro = erroAoExcluir("anuncio", ctx.anuncios.filter((x) => x.adset_id === a.adset_id && !removido(x.status)).length);
+      if (erro) return { erro };
+      await ctx.meta.excluir(alvo);
+      await ctx.admin.from("meta_anuncios").update({ status: "DELETED", atualizado_em: agora }).eq("organizacao_id", org).eq("ad_id", alvo);
+      await auditar(ctx, "anuncio.excluido", { anuncio: alvo, nome: a.nome });
+      await refletir(ctx.admin, org, ctx.campanha.account_id);
+      return { mensagem: `“${a.nome ?? alvo}” foi excluído na Meta. O histórico continua no Desempenho.` };
+    }
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+  // Fora do try: o redirect do Next funciona lançando um erro próprio.
+  if (voltarParaLista) redirect(rotaOrg(slug, "/campanhas"));
+  return null;
 }

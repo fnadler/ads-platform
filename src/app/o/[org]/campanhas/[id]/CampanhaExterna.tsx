@@ -66,7 +66,7 @@ export async function CampanhaExterna({ slug, metaId }: { slug: string; metaId: 
 
       <div className="grid gap-6">
         <Aviso>
-          Esta campanha foi criada direto no Gerenciador de Anúncios. Aqui você pausa e reativa campanha, conjuntos e anúncios e muda verba, datas e nomes. Para criar anúncios ou mudar o público, ainda use o Gerenciador.
+          Esta campanha foi criada direto no Gerenciador de Anúncios. Aqui você pausa e reativa campanha, conjuntos e anúncios e muda verba, datas e nomes. Também dá para excluir. Para criar anúncios ou mudar o público, ainda use o Gerenciador.
           {gerenciador && (
             <>
               {" "}

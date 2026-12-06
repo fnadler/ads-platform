@@ -5,7 +5,7 @@ import type { Resultado } from "@/components/Formulario";
 import { Modal } from "@/components/Modal";
 import { Aviso, Botao, Campo } from "@/components/ui";
 import { planoTransferencia, restantePorDia, type Orcamento, type TipoVerba } from "@/lib/campanhas/gestao";
-import { mudarFim, mudarSituacao, mudarVerba, renomear, transferirVerba } from "@/lib/campanhas/gestaoAcoes";
+import { excluir, mudarFim, mudarSituacao, mudarVerba, renomear, transferirVerba } from "@/lib/campanhas/gestaoAcoes";
 import { moeda as formatarMoeda } from "@/lib/formato";
 
 // Ações de Gerenciar › Conjuntos e anúncios. Cada botão abre uma confirmação que diz o que vai acontecer na
@@ -17,6 +17,8 @@ export interface ContextoGestao {
   moeda: string;
   fuso: string;
   teto: number;
+  /** Para voltar à lista depois de excluir uma campanha que nunca gastou. */
+  slug: string;
 }
 
 type Objeto = "campanha" | "conjunto" | "anuncio";
@@ -26,7 +28,8 @@ export type Pedido =
   | { tipo: "verba"; objeto: "campanha" | "conjunto"; alvo: string; nome: string; verba: { tipo: TipoVerba; valor: number; gasto: number; fim: string | null } }
   | { tipo: "fim"; objeto: "campanha" | "conjunto"; alvo: string; nome: string; atual: string; conjuntos: number; total: { valor: number; gasto: number } | null }
   | { tipo: "nome"; objeto: Objeto; alvo: string; nome: string }
-  | { tipo: "transferir"; origens: Orcamento[]; destinos: Orcamento[] };
+  | { tipo: "transferir"; origens: Orcamento[]; destinos: Orcamento[] }
+  | { tipo: "excluir"; objeto: Objeto; alvo: string; nome: string; semGasto: boolean };
 
 const TITULO: Record<Pedido["tipo"], string> = {
   situacao: "Pausar ou reativar",
@@ -34,9 +37,17 @@ const TITULO: Record<Pedido["tipo"], string> = {
   fim: "Mudar a data de fim",
   nome: "Trocar o nome",
   transferir: "Passar verba para outra campanha",
+  excluir: "Excluir",
 };
 
-const tituloDe = (p: Pedido) => (p.tipo === "situacao" ? (p.acao === "pausar" ? `Pausar ${p.objeto === "conjunto" ? "conjunto" : "anúncio"}` : `Reativar ${p.objeto === "conjunto" ? "conjunto" : "anúncio"}`) : TITULO[p.tipo]);
+const NOME_OBJETO: Record<Objeto, string> = { campanha: "campanha", conjunto: "conjunto", anuncio: "anúncio" };
+
+const tituloDe = (p: Pedido) =>
+  p.tipo === "situacao"
+    ? `${p.acao === "pausar" ? "Pausar" : "Reativar"} ${NOME_OBJETO[p.objeto]}`
+    : p.tipo === "excluir"
+      ? `Excluir ${NOME_OBJETO[p.objeto]}`
+      : TITULO[p.tipo];
 
 export function BotaoGestao({ pedido, ctx, rotulo, variante = "secundario" }: { pedido: Pedido; ctx: ContextoGestao; rotulo: string; variante?: "peso" | "secundario" | "fantasma" | "perigo" }) {
   const [aberto, setAberto] = useState(false);
@@ -61,6 +72,7 @@ export function BotaoGestao({ pedido, ctx, rotulo, variante = "secundario" }: { 
         {pedido.tipo === "fim" && <FormFim key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
         {pedido.tipo === "nome" && <FormNome key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
         {pedido.tipo === "transferir" && <FormTransferir key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
+        {pedido.tipo === "excluir" && <FormExcluir key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
       </Modal>
     </>
   );
@@ -349,6 +361,36 @@ function FormTransferir({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "transf
         />
       )}
       <Rodape estado={estado} enviando={enviando} rotulo="Passar verba" desabilitado={!plano || "erro" in plano} fechar={fechar} />
+    </form>
+  );
+}
+
+// ───────────────────────────── Excluir ─────────────────────────────
+
+function FormExcluir({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "excluir" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const [estado, enviar, enviando] = useActionState(excluir, null);
+  const [confirmacao, setConfirmacao] = useState("");
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  const itens: ReactNode[] =
+    p.objeto === "campanha"
+      ? [
+          <>“{p.nome}” é excluída na Meta, com todos os conjuntos e anúncios. Não dá para desfazer nem reativar depois.</>,
+          p.semGasto
+            ? "Como ela nunca gastou, sai também da plataforma: some da lista, com o rascunho, os criativos e as metas."
+            : "O que ela gastou e trouxe continua no Desempenho e no Balanço. Na lista, ela aparece como Excluída.",
+        ]
+      : [
+          p.objeto === "conjunto" ? <>“{p.nome}” é excluído na Meta, com os anúncios dele.</> : <>“{p.nome}” é excluído na Meta.</>,
+          "Não dá para desfazer nem reativar depois. O histórico continua no Desempenho.",
+        ];
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} objeto={p.objeto} alvo={p.alvo} />
+      <input type="hidden" name="slug" value={ctx.slug} />
+      <Passos itens={itens} />
+      <p className="text-sm text-ink-2">Se a ideia é só parar de gastar, pausar resolve e dá para voltar atrás.</p>
+      <Campo rotulo="Digite EXCLUIR para confirmar" name="confirmacao" value={confirmacao} onChange={(e) => setConfirmacao(e.target.value)} autoComplete="off" required />
+      <Rodape estado={estado} enviando={enviando} rotulo={`Excluir ${NOME_OBJETO[p.objeto]}`} variante="perigo" desabilitado={confirmacao.trim().toUpperCase() !== "EXCLUIR"} fechar={fechar} />
     </form>
   );
 }
