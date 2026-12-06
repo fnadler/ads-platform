@@ -4,7 +4,18 @@ import { lerSegredo, type SegredoMeta } from "@/lib/conexoes/segredos";
 import { ClienteMetaEscrita } from "@/lib/integracoes/metaEscrita";
 import type { ResultadoJob, Sincronizacao } from "@/lib/jobs/tipos";
 import type { Publico } from "@/lib/publicos/modelo";
-import { payloadAnuncio, payloadCampanha, payloadConjunto, payloadCriativo, planoConjuntos, validarRascunho, type ConfigPublicacao, type CriativoRascunho } from "./modelo";
+import {
+  payloadAnuncio,
+  payloadCampanha,
+  payloadConjunto,
+  payloadCriativo,
+  planoConjuntos,
+  problemasDosCriativos,
+  Rascunho,
+  validarRascunho,
+  type ConfigPublicacao,
+  type CriativoRascunho,
+} from "./modelo";
 
 // Publicação de uma campanha do assistente (job da fila, alvo = id da campanha). Passos idempotentes — o id
 // de cada objeto criado na Meta é gravado na hora, então uma retomada continua de onde parou sem duplicar:
@@ -13,6 +24,7 @@ import { payloadAnuncio, payloadCampanha, payloadConjunto, payloadCriativo, plan
 //   3. campanha → um conjunto por público → criativo de cada peça → anúncio de cada peça em cada conjunto,
 //      tudo PAUSADO (com mais de um público, o orçamento fica na campanha).
 // Ativar é outro passo (ação na tela), nunca automático.
+// Campanha já ativa: o mesmo job cria só os anúncios novos (e as edições) — ver executarAdicao.
 
 export const BUCKET_UPLOADS = "uploads-criativos";
 const ESPERA_VIDEO_S = 30;
@@ -26,6 +38,7 @@ interface CriativoLinha extends CriativoRascunho {
   meta_thumb_url: string | null;
   meta_creative_id: string | null;
   meta_ad_id: string | null;
+  substitui_criativo_id: string | null;
 }
 
 export async function carregarContextoPublicacao(admin: SupabaseClient, organizacaoId: string, campanhaId: string) {
@@ -56,6 +69,7 @@ export async function carregarContextoPublicacao(admin: SupabaseClient, organiza
 
 export async function executarPublicacao(admin: SupabaseClient, s: Sincronizacao, temTempo: () => boolean): Promise<ResultadoJob> {
   const ctx = await carregarContextoPublicacao(admin, s.organizacao_id, s.alvo);
+  if (ctx.campanha.status === "ativa") return executarAdicao(admin, s, ctx, temTempo);
   const { campanha, criativos, config, fuso, moeda, publicos } = ctx;
   const atualizarCampanha = (campos: Record<string, unknown>) =>
     admin.from("campanhas_assistente").update({ ...campos, atualizado_em: new Date().toISOString() }).eq("id", campanha.id);
@@ -162,6 +176,117 @@ export async function executarPublicacao(admin: SupabaseClient, s: Sincronizacao
     return { status: "pronto", linhas: criados };
   } catch (e) {
     await atualizarCampanha({ status: "erro", erro: e instanceof Error ? e.message : String(e) });
+    throw e;
+  }
+}
+
+// ───────────────────────────── Anúncios novos em campanha ativa ─────────────────────────────
+
+const ESTADOS_REMOVIDOS = ["DELETED", "ARCHIVED"];
+
+/**
+ * Campanha já no ar: cria os criativos que ainda não viraram anúncio (enviados depois, ou edições de um anúncio
+ * publicado) em cada conjunto vivo da campanha, e já ativa — a pessoa confirmou na tela. Edição: depois que o
+ * anúncio novo está criado e ativo, o anúncio que ele substitui é pausado. A campanha continua “ativa”; erro
+ * fica no criativo e no aviso da campanha. Mesmos passos idempotentes da publicação.
+ */
+async function executarAdicao(admin: SupabaseClient, s: Sincronizacao, ctx: Awaited<ReturnType<typeof carregarContextoPublicacao>>, temTempo: () => boolean): Promise<ResultadoJob> {
+  const { campanha, config, criativos } = ctx;
+  const org = s.organizacao_id;
+  const atualizarCriativo = (id: string, campos: Record<string, unknown>) => admin.from("criativos_assistente").update(campos).eq("id", id).eq("organizacao_id", org);
+  const novos = criativos.filter((c) => c.status !== "criado");
+  let atual: CriativoLinha | null = null;
+  try {
+    if (!novos.length) return { status: "pronto", linhas: 0 };
+    if (!config?.account_id || !config.page_id) throw new Error("Complete a configuração de publicação (conta e Página) em Configurações.");
+    const r = Rascunho.safeParse(campanha.rascunho);
+    if (!r.success) throw new Error("Não consegui ler o destino da campanha. Informe a página de destino em cada anúncio novo.");
+    const problemas = problemasDosCriativos(criativos);
+    if (problemas.length) throw new Error(problemas.map((p) => p.texto).join(" "));
+    const accountId = campanha.account_id ?? config.account_id;
+    const meta = new ClienteMetaEscrita({ token: ctx.token, admin, organizacaoId: org, campanhaId: campanha.id, metaCampaignId: campanha.meta_campaign_id, usuarioId: campanha.criado_por });
+
+    // Conjuntos vivos: os montados aqui que a leitura não tem como excluídos ou arquivados.
+    const [{ data: conjuntosMontados }, { data: lidos }] = await Promise.all([
+      admin.from("conjuntos_assistente").select("id, meta_adset_id").eq("campanha_id", campanha.id).eq("organizacao_id", org).not("meta_adset_id", "is", null),
+      admin.from("meta_conjuntos").select("adset_id, effective_status").eq("organizacao_id", org).eq("campaign_id", campanha.meta_campaign_id),
+    ]);
+    const removidos = new Set((lidos ?? []).filter((l) => ESTADOS_REMOVIDOS.includes(l.effective_status ?? "")).map((l) => l.adset_id));
+    const conjuntos = (conjuntosMontados ?? []).filter((c) => !removidos.has(c.meta_adset_id!));
+    if (!conjuntos.length) throw new Error("A campanha não tem conjunto no ar para receber os anúncios.");
+
+    // 1. Mídias (as edições já têm: reaproveitam a do anúncio original)
+    for (const c of novos) {
+      atual = c;
+      if (!temTempo()) return { status: "continuar", cursor: { fase: "midias" }, linhas: 0 };
+      if (c.tipo === "video" && !c.meta_video_id) {
+        const { data: assinada, error } = await admin.storage.from(BUCKET_UPLOADS).createSignedUrl(c.arquivo_path, 3600);
+        if (error || !assinada) throw new Error(`Arquivo de “${c.nome}” não encontrado no Storage.`);
+        c.meta_video_id = await meta.enviarVideo(accountId, assinada.signedUrl, c.nome);
+        await atualizarCriativo(c.id, { meta_video_id: c.meta_video_id, status: "enviado", erro: null });
+      }
+      if (c.tipo === "imagem" && !c.meta_image_hash) {
+        const { data: arquivo, error } = await admin.storage.from(BUCKET_UPLOADS).download(c.arquivo_path);
+        if (error || !arquivo) throw new Error(`Arquivo de “${c.nome}” não encontrado no Storage.`);
+        c.meta_image_hash = await meta.enviarImagem(accountId, Buffer.from(await arquivo.arrayBuffer()).toString("base64"), c.nome);
+        await atualizarCriativo(c.id, { meta_image_hash: c.meta_image_hash, status: "processado", erro: null });
+      }
+    }
+    // 2. Vídeos processados
+    for (const c of novos.filter((x) => x.tipo === "video" && !x.meta_thumb_url)) {
+      atual = c;
+      const { situacao } = await meta.situacaoVideo(c.meta_video_id!);
+      if (situacao === "error") throw new Error(`A Meta não conseguiu processar o vídeo “${c.nome}”. Confira o arquivo (MP4/MOV, até 50 MB) e envie de novo.`);
+      if (situacao !== "ready") return { status: "continuar", cursor: { fase: "processando" }, linhas: 0, atrasoSegundos: ESPERA_VIDEO_S };
+      const thumb = await meta.miniaturaVideo(c.meta_video_id!);
+      if (!thumb) return { status: "continuar", cursor: { fase: "miniatura" }, linhas: 0, atrasoSegundos: ESPERA_VIDEO_S };
+      c.meta_thumb_url = thumb;
+      await atualizarCriativo(c.id, { meta_thumb_url: thumb, status: "processado" });
+    }
+
+    // 3. Criativo → anúncio em cada conjunto vivo → ativa → pausa o substituído
+    const { data: existentes } = await admin
+      .from("anuncios_assistente")
+      .select("criativo_id, conjunto_id, meta_ad_id")
+      .eq("organizacao_id", org)
+      .in(
+        "conjunto_id",
+        conjuntos.map((c) => c.id),
+      );
+    const jaCriado = new Set((existentes ?? []).filter((x) => x.meta_ad_id).map((x) => `${x.criativo_id}:${x.conjunto_id}`));
+    let criados = 0;
+    for (const c of novos) {
+      atual = c;
+      if (!temTempo()) return { status: "continuar", cursor: { fase: "anuncios" }, linhas: criados };
+      if (!c.meta_creative_id) {
+        c.meta_creative_id = (await meta.criar(accountId, "adcreatives", payloadCriativo(c, r.data, config, { video_id: c.meta_video_id, thumb_url: c.meta_thumb_url, image_hash: c.meta_image_hash }))).id!;
+        await atualizarCriativo(c.id, { meta_creative_id: c.meta_creative_id });
+      }
+      for (const cj of conjuntos) {
+        if (jaCriado.has(`${c.id}:${cj.id}`)) continue;
+        const adId = (await meta.criar(accountId, "ads", payloadAnuncio(c, cj.meta_adset_id!, c.meta_creative_id))).id!;
+        const { error } = await admin.from("anuncios_assistente").upsert({ organizacao_id: org, criativo_id: c.id, conjunto_id: cj.id, meta_ad_id: adId }, { onConflict: "criativo_id,conjunto_id" });
+        if (error) throw new Error(`Anúncio criado na Meta (${adId}), mas não foi possível registrar: ${error.message}`);
+        await meta.ativar(adId);
+        criados++;
+      }
+      if (c.substitui_criativo_id) {
+        const { data: antigos } = await admin.from("anuncios_assistente").select("meta_ad_id").eq("organizacao_id", org).eq("criativo_id", c.substitui_criativo_id).not("meta_ad_id", "is", null);
+        for (const a of antigos ?? []) {
+          // Já excluído ou pausado na Meta: segue (a pausa é só para não ficarem os dois no ar).
+          await meta.pausar(a.meta_ad_id!).catch((e) => console.error("[adicao] pausar substituído", a.meta_ad_id, (e as Error).message));
+        }
+      }
+      await atualizarCriativo(c.id, { status: "criado", erro: null });
+    }
+    await admin.from("campanhas_assistente").update({ erro: null, atualizado_em: new Date().toISOString() }).eq("id", campanha.id);
+    // Os anúncios novos aparecem em Conjuntos e anúncios depois da releitura da conta.
+    await admin.rpc("enfileirar_sincronizacao", { p_org: org, p_tipo: "meta", p_alvo: accountId, p_modo: "manual", p_atraso: 60 });
+    return { status: "pronto", linhas: criados };
+  } catch (e) {
+    const texto = e instanceof Error ? e.message : String(e);
+    if (atual) await atualizarCriativo(atual.id, { status: "erro", erro: texto });
+    await admin.from("campanhas_assistente").update({ erro: `Anúncios novos: ${texto}`, atualizado_em: new Date().toISOString() }).eq("id", campanha.id);
     throw e;
   }
 }

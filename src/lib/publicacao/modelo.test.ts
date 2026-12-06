@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { avaliarParametros } from "@/lib/rastreio/regras";
 import type { Publico } from "@/lib/publicos/modelo";
-import { horarioComFuso, menorUnidade, nomeConjunto, payloadAnuncio, payloadCampanha, payloadConjunto, payloadCriativo, planoConjuntos, validarRascunho, type ConfigPublicacao, type CriativoRascunho } from "./modelo";
+import { horarioComFuso, menorUnidade, nomeConjunto, nomeDaEdicao, payloadAnuncio, payloadCampanha, payloadConjunto, payloadCriativo, planoConjuntos, validarRascunho, type ConfigPublicacao, type CriativoRascunho } from "./modelo";
 
 const config: ConfigPublicacao = { account_id: "act_1", page_id: "111", instagram_user_id: "222", pixel_id: "333", teto_verba_diaria: 100 };
 const bruto = {
@@ -171,5 +171,12 @@ describe("públicos na campanha", () => {
     const textos = v.problemas.map((p) => p.texto).join(" | ");
     expect(textos).toMatch(/ainda não foi criado na Meta/);
     expect(textos).toMatch(/incluído e excluído/);
+  });
+});
+
+describe("nomeDaEdicao", () => {
+  it("acrescenta ou sobe a versão, sem repetir nome existente", () => {
+    expect(nomeDaEdicao("V1 | Reel gaveta", [])).toBe("V1 | Reel gaveta v2");
+    expect(nomeDaEdicao("V1 | Reel gaveta v2", ["V1 | Reel gaveta v3"])).toBe("V1 | Reel gaveta v4");
   });
 });

@@ -5,7 +5,9 @@ import type { Resultado } from "@/components/Formulario";
 import { Modal } from "@/components/Modal";
 import { Aviso, Botao, Campo } from "@/components/ui";
 import { planoTransferencia, restantePorDia, type Orcamento, type TipoVerba } from "@/lib/campanhas/gestao";
-import { excluir, mudarFim, mudarSituacao, mudarVerba, renomear, transferirVerba } from "@/lib/campanhas/gestaoAcoes";
+import { excluir, mudarFim, mudarSituacao, mudarVerba, renomear, transferirVerba, trocarEvento, trocarPublico } from "@/lib/campanhas/gestaoAcoes";
+import type { OpcaoPublico } from "@/lib/campanhas/opcoesPublico";
+import { EVENTOS } from "@/lib/publicacao/modelo";
 import { moeda as formatarMoeda } from "@/lib/formato";
 
 // Ações de Gerenciar › Conjuntos e anúncios. Cada botão abre uma confirmação que diz o que vai acontecer na
@@ -29,7 +31,10 @@ export type Pedido =
   | { tipo: "fim"; objeto: "campanha" | "conjunto"; alvo: string; nome: string; atual: string; conjuntos: number; total: { valor: number; gasto: number } | null }
   | { tipo: "nome"; objeto: Objeto; alvo: string; nome: string }
   | { tipo: "transferir"; origens: Orcamento[]; destinos: Orcamento[] }
-  | { tipo: "excluir"; objeto: Objeto; alvo: string; nome: string; semGasto: boolean };
+  | { tipo: "excluir"; objeto: Objeto; alvo: string; nome: string; semGasto: boolean }
+  | { tipo: "evento"; alvo: string; nome: string; atual: string | null; anuncios: number; ligado: boolean; orcamentoTotal: boolean }
+  | { tipo: "publico"; alvo: string; nome: string; opcoes: OpcaoPublico[]; atual: string; excluidos: string[] };
+
 
 const TITULO: Record<Pedido["tipo"], string> = {
   situacao: "Pausar ou reativar",
@@ -38,6 +43,8 @@ const TITULO: Record<Pedido["tipo"], string> = {
   nome: "Trocar o nome",
   transferir: "Passar verba para outra campanha",
   excluir: "Excluir",
+  evento: "Trocar o evento de otimização",
+  publico: "Trocar o público",
 };
 
 const NOME_OBJETO: Record<Objeto, string> = { campanha: "campanha", conjunto: "conjunto", anuncio: "anúncio" };
@@ -73,6 +80,8 @@ export function BotaoGestao({ pedido, ctx, rotulo, variante = "secundario" }: { 
         {pedido.tipo === "nome" && <FormNome key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
         {pedido.tipo === "transferir" && <FormTransferir key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
         {pedido.tipo === "excluir" && <FormExcluir key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
+        {pedido.tipo === "evento" && <FormEvento key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
+        {pedido.tipo === "publico" && <FormPublico key={vez} p={pedido} ctx={ctx} fechar={fechar} />}
       </Modal>
     </>
   );
@@ -391,6 +400,97 @@ function FormExcluir({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "excluir" 
       <p className="text-sm text-ink-2">Se a ideia é só parar de gastar, pausar resolve e dá para voltar atrás.</p>
       <Campo rotulo="Digite EXCLUIR para confirmar" name="confirmacao" value={confirmacao} onChange={(e) => setConfirmacao(e.target.value)} autoComplete="off" required />
       <Rodape estado={estado} enviando={enviando} rotulo={`Excluir ${NOME_OBJETO[p.objeto]}`} variante="perigo" desabilitado={confirmacao.trim().toUpperCase() !== "EXCLUIR"} fechar={fechar} />
+    </form>
+  );
+}
+
+// ───────────────────────────── Trocar evento ─────────────────────────────
+
+function FormEvento({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "evento" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const [estado, enviar, enviando] = useActionState(trocarEvento, null);
+  const opcoes = Object.entries(EVENTOS).filter(([k]) => k !== p.atual);
+  const [evento, setEvento] = useState(opcoes[0]?.[0] ?? "");
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  const nomeAtual = p.atual ? ((EVENTOS as Record<string, string>)[p.atual] ?? p.atual) : "—";
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} objeto="conjunto" alvo={p.alvo} />
+      <p className="text-sm text-ink-2">
+        Hoje “{p.nome}” otimiza para <strong className="text-ink">{nomeAtual}</strong>. A Meta não deixa trocar o evento de um conjunto publicado, então a plataforma faz o que o
+        Gerenciador faria: um conjunto novo, igual, com o evento certo.
+      </p>
+      <label className="flex flex-col gap-1.5 text-sm">
+        <span className="font-[550] text-ink">Otimizar para</span>
+        <select name="evento" value={evento} onChange={(e) => setEvento(e.target.value)} className="min-h-11 w-full rounded-md border border-line-strong bg-surface px-3 text-sm text-ink outline-none focus:border-accent">
+          {opcoes.map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
+      </label>
+      <Passos
+        itens={[
+          <>Cria um conjunto igual (mesmo público, datas e atribuição) otimizando para “{(EVENTOS as Record<string, string>)[evento]}”.</>,
+          `Leva ${p.anuncios === 1 ? "o anúncio" : `os ${p.anuncios} anúncios`} do conjunto, com os mesmos criativos.`,
+          p.orcamentoTotal ? "O orçamento total vai com o que ainda falta gastar." : "A verba continua a mesma.",
+          p.ligado ? "Liga o que estava ligado. A Meta analisa os anúncios de novo e recomeça o aprendizado: os primeiros dias costumam custar mais." : "Tudo fica pausado, como está agora.",
+          "Exclui o conjunto antigo. O que ele gastou e trouxe continua no Desempenho.",
+        ]}
+      />
+      <Rodape estado={estado} enviando={enviando} rotulo="Trocar o evento" desabilitado={!evento} fechar={fechar} />
+    </form>
+  );
+}
+
+// ───────────────────────────── Trocar público ─────────────────────────────
+
+function FormPublico({ p, ctx, fechar }: { p: Extract<Pedido, { tipo: "publico" }>; ctx: ContextoGestao; fechar: () => void }) {
+  const [estado, enviar, enviando] = useActionState(trocarPublico, null);
+  const [publico, setPublico] = useState(p.atual);
+  const [excluir, setExcluir] = useState<string[]>(p.excluidos);
+  if (estado?.mensagem) return <Feito estado={estado} fechar={fechar} />;
+  const linha = "flex min-h-11 cursor-pointer items-center gap-3 rounded-md border px-3 py-2";
+  return (
+    <form action={enviar} className="flex flex-col gap-5">
+      <Escondidos ctx={ctx} objeto="conjunto" alvo={p.alvo} />
+      <fieldset className="flex flex-col gap-2">
+        <legend className="mb-1 text-sm font-[550] text-ink">Público de “{p.nome}”</legend>
+        {[{ id: "rapido", nome: "Público rápido (país e idade da campanha)", tipo: "", impedimento: null, excluivel: false }, ...p.opcoes].map((o) => (
+          <label key={o.id} className={`${linha} ${publico === o.id ? "border-accent bg-accent-soft" : "border-line hover:bg-surface-2"} ${o.impedimento ? "opacity-60" : ""}`}>
+            <input type="radio" name="publico" value={o.id} checked={publico === o.id} disabled={!!o.impedimento} onChange={() => setPublico(o.id)} className="size-4 accent-[var(--color-accent)]" />
+            <span className="flex flex-col">
+              <span className="text-sm text-ink">{o.nome}</span>
+              {o.impedimento && <span className="text-xs text-ink-3">{o.impedimento}</span>}
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      {p.opcoes.some((o) => o.excluivel) && (
+        <fieldset className="flex flex-col gap-2">
+          <legend className="mb-1 text-sm font-[550] text-ink">Excluir</legend>
+          <div className="flex flex-wrap gap-2">
+            {p.opcoes
+              .filter((o) => o.excluivel)
+              .map((o) => (
+                <label key={o.id} className="flex min-h-10 cursor-pointer items-center gap-2 rounded-full border border-line px-3 text-sm has-[:checked]:border-err-line has-[:checked]:bg-err-soft">
+                  <input
+                    type="checkbox"
+                    name="excluir"
+                    value={o.id}
+                    checked={excluir.includes(o.id)}
+                    disabled={o.id === publico}
+                    onChange={(e) => setExcluir((xs) => (e.target.checked ? [...xs, o.id] : xs.filter((x) => x !== o.id)))}
+                    className="size-4"
+                  />
+                  {o.nome}
+                </label>
+              ))}
+          </div>
+        </fieldset>
+      )}
+      <Aviso tom="alerta">Trocar o público faz a Meta recomeçar o aprendizado do conjunto: os primeiros dias costumam custar mais.</Aviso>
+      <Rodape estado={estado} enviando={enviando} rotulo="Trocar o público" fechar={fechar} />
     </form>
   );
 }

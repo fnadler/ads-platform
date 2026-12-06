@@ -88,3 +88,53 @@ export function podeTirarDoTotal(orcamentoTotal: number, gasto: number, valor: n
   if (novo < gasto * 1.1) return { ok: false, erro: "O orçamento que sobra não cobre o que a campanha já gastou. Diminua o valor do teste ou some ao orçamento." };
   return { ok: true };
 }
+
+// ───────────────────────────── Trocar o evento de otimização ─────────────────────────────
+
+/** O conjunto como a Meta tem agora, com o que a cópia precisa além de público, otimização e verba. */
+export interface ConjuntoVivo extends ConjuntoOriginal {
+  name?: string;
+  status?: string;
+  start_time?: string;
+}
+export const CAMPOS_CONJUNTO_COPIA = `${CAMPOS_CONJUNTO},name,status,start_time`;
+
+/**
+ * A Meta não deixa trocar o evento de um conjunto publicado: cria-se um conjunto igual (público, atribuição,
+ * datas, verba) com o evento novo. Orçamento total: o conjunto novo leva o que ainda não foi gasto (o gasto fica
+ * no antigo, que é excluído); diário: a mesma verba por dia. Começa agora, ou no início programado se ainda não
+ * começou. Nasce pausado.
+ */
+export function payloadTrocaEvento(original: ConjuntoVivo, campaignId: string, evento: string, gasto: number, moeda: string, agora: Date): { payload: Record<string, unknown> } | { erro: string } {
+  const promovido = (original.promoted_object ?? null) as { pixel_id?: string; custom_event_type?: string } | null;
+  if (original.optimization_goal !== "OFFSITE_CONVERSIONS" || !promovido?.pixel_id) return { erro: "Este conjunto não otimiza para um evento do site: não há evento para trocar." };
+  if (promovido.custom_event_type === evento) return { erro: "O conjunto já otimiza para esse evento." };
+  const fim = original.end_time ? new Date(original.end_time) : null;
+  if (fim && fim.getTime() < agora.getTime() + 3_600_000) return { erro: "Este conjunto termina em menos de 1 hora: não dá tempo de recriar." };
+  let verba: Record<string, number> = {};
+  if (temOrcamento(original.lifetime_budget)) {
+    const restante = Number(original.lifetime_budget) - menorUnidade(gasto, moeda);
+    if (restante < menorUnidade(1, moeda)) return { erro: "O orçamento total deste conjunto já foi gasto: não sobra verba para o conjunto novo." };
+    verba = { lifetime_budget: restante };
+  } else if (temOrcamento(original.daily_budget)) verba = { daily_budget: Number(original.daily_budget) };
+  const comVerba = Object.keys(verba).length > 0;
+  const inicio = original.start_time && Date.parse(original.start_time) > agora.getTime() ? original.start_time : agora.toISOString();
+  return {
+    payload: {
+      name: original.name ?? "Conjunto",
+      campaign_id: campaignId,
+      status: "PAUSED",
+      ...verba,
+      billing_event: original.billing_event ?? "IMPRESSIONS",
+      optimization_goal: "OFFSITE_CONVERSIONS",
+      // Com orçamento de campanha, a estratégia de lance é da campanha.
+      ...(comVerba ? { bid_strategy: original.bid_strategy ?? "LOWEST_COST_WITHOUT_CAP" } : {}),
+      destination_type: original.destination_type ?? "WEBSITE",
+      promoted_object: { ...promovido, custom_event_type: evento },
+      attribution_spec: original.attribution_spec,
+      targeting: original.targeting,
+      start_time: inicio,
+      ...(original.end_time ? { end_time: original.end_time } : {}),
+    },
+  };
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fimDoTeste, nomeConjuntoTeste, payloadConjuntoTeste, podeTirarDoTotal, verbaPorDia, verbaSugeridaTeste } from "./ajustes";
+import { fimDoTeste, nomeConjuntoTeste, payloadConjuntoTeste, podeTirarDoTotal, verbaPorDia, verbaSugeridaTeste, payloadTrocaEvento } from "./ajustes";
 
 const agora = new Date("2026-11-08T15:00:00Z");
 
@@ -45,5 +45,47 @@ describe("ajustes da campanha", () => {
     expect(podeTirarDoTotal(750, 330, 90).ok).toBe(true);
     expect(podeTirarDoTotal(750, 640, 90).ok).toBe(false);
     expect(podeTirarDoTotal(80, 0, 90).ok).toBe(false);
+  });
+});
+
+describe("payloadTrocaEvento", () => {
+  const agora = new Date("2026-12-07T12:00:00Z");
+  const original = {
+    name: "GN | Vendedores | Dez | BR 18-65",
+    status: "ACTIVE",
+    optimization_goal: "OFFSITE_CONVERSIONS",
+    billing_event: "IMPRESSIONS",
+    bid_strategy: "LOWEST_COST_WITHOUT_CAP",
+    destination_type: "WEBSITE",
+    promoted_object: { pixel_id: "99", custom_event_type: "START_TRIAL" },
+    attribution_spec: [{ event_type: "CLICK_THROUGH", window_days: 7 }],
+    targeting: { geo_locations: { countries: ["BR"] } },
+    start_time: "2026-12-07T03:00:00+0000",
+    end_time: "2026-12-21T02:59:00+0000",
+    lifetime_budget: "38000",
+  };
+  it("leva o que falta gastar, o mesmo público e o evento novo, pausado", () => {
+    const r = payloadTrocaEvento(original, "1", "COMPLETE_REGISTRATION", 80, "BRL", agora);
+    expect(r).toMatchObject({
+      payload: {
+        lifetime_budget: 30000,
+        promoted_object: { pixel_id: "99", custom_event_type: "COMPLETE_REGISTRATION" },
+        targeting: original.targeting,
+        status: "PAUSED",
+        start_time: agora.toISOString(),
+        end_time: original.end_time,
+      },
+    });
+  });
+  it("antes de começar, mantém o início programado; com orçamento de campanha, sem verba nem lance", () => {
+    const r = payloadTrocaEvento({ ...original, lifetime_budget: "0", start_time: "2026-12-08T03:00:00+0000" }, "1", "COMPLETE_REGISTRATION", 0, "BRL", agora);
+    expect("payload" in r && r.payload.start_time).toBe("2026-12-08T03:00:00+0000");
+    expect("payload" in r && "bid_strategy" in r.payload).toBe(false);
+    expect("payload" in r && "lifetime_budget" in r.payload).toBe(false);
+  });
+  it("recusa o mesmo evento, conjunto sem evento do site e orçamento esgotado", () => {
+    expect(payloadTrocaEvento(original, "1", "START_TRIAL", 0, "BRL", agora)).toMatchObject({ erro: expect.stringMatching(/já otimiza/) });
+    expect(payloadTrocaEvento({ ...original, optimization_goal: "LINK_CLICKS" }, "1", "LEAD", 0, "BRL", agora)).toMatchObject({ erro: expect.stringMatching(/não otimiza/) });
+    expect(payloadTrocaEvento(original, "1", "LEAD", 380, "BRL", agora)).toMatchObject({ erro: expect.stringMatching(/já foi gasto/) });
   });
 });

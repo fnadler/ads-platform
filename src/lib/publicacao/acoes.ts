@@ -11,7 +11,7 @@ import { ClienteMetaEscrita, lerPrerequisitos } from "@/lib/integracoes/metaEscr
 import { rotaOrg } from "@/lib/rotas";
 import { criarClienteAdmin } from "@/lib/supabase/admin";
 import { BUCKET_UPLOADS, carregarContextoPublicacao } from "./job";
-import { CHAMADAS, problemaDestino, payloadCampanha, validarRascunho } from "./modelo";
+import { CHAMADAS, nomeDaEdicao, problemaDestino, payloadCampanha, problemasDosCriativos, validarRascunho, type CriativoRascunho } from "./modelo";
 
 // Ações do assistente de campanhas. Gestor monta e envia; o dono conecta a credencial de publicação e
 // define Página, Instagram, conjunto de dados e o teto de verba. Ativar (começar a gastar) pede confirmação.
@@ -300,7 +300,11 @@ export async function removerCriativo(_: Resultado, dados: FormData): Promise<Re
     const { error, count } = await supabase.from("criativos_assistente").delete({ count: "exact" }).eq("id", String(dados.get("id"))).eq("organizacao_id", orgId);
     if (error) return { erro: error.message };
     if (!count) return { erro: "Este anúncio já foi criado na Meta." };
-    if (c?.arquivo_path) await supabase.storage.from(BUCKET_UPLOADS).remove([c.arquivo_path]);
+    // Uma edição usa o arquivo do anúncio original: só apaga o arquivo quando ninguém mais usa.
+    const { count: outros } = c?.arquivo_path
+      ? await supabase.from("criativos_assistente").select("id", { count: "exact", head: true }).eq("organizacao_id", orgId).eq("arquivo_path", c.arquivo_path)
+      : { count: 0 };
+    if (c?.arquivo_path && !outros) await supabase.storage.from(BUCKET_UPLOADS).remove([c.arquivo_path]);
     refresh();
     return null;
   } catch (e) {
@@ -392,6 +396,82 @@ export async function ativarCampanha(_: Resultado, dados: FormData): Promise<Res
     await supabase.rpc("registrar_auditoria", { p_org: orgId, p_acao: "campanha.ativada", p_detalhes: { campanha: id, meta_campaign_id: c.meta_campaign_id } });
     refresh();
     return { mensagem: "Campanha ativada. Ela começa a veicular no início programado, depois da análise da Meta." };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+}
+
+// ───────────────────────────── Campanha no ar: anúncios novos e edições ─────────────────────────────
+
+/**
+ * Editar um anúncio publicado: o criativo na Meta não muda depois de criado, então cria-se um criativo novo com a
+ * mesma mídia (já enviada à Meta) e os mesmos textos, para a pessoa mudar o que quiser. Ao publicar, o anúncio
+ * novo vai ao ar e o antigo é pausado.
+ */
+export async function prepararEdicao(_: Resultado, dados: FormData): Promise<Resultado> {
+  const orgId = String(dados.get("organizacao_id"));
+  const id = String(dados.get("id"));
+  try {
+    await acessoOrganizacao(orgId, "gestor");
+    const admin = criarClienteAdmin();
+    const { data: c } = await admin.from("criativos_assistente").select("*").eq("id", id).eq("organizacao_id", orgId).maybeSingle();
+    if (!c) return { erro: "Anúncio não encontrado." };
+    const { data: campanha } = await admin.from("campanhas_assistente").select("status").eq("id", c.campanha_id).single();
+    if (campanha?.status !== "ativa") return { erro: "Só dá para editar anúncios de campanha ativa. Antes de ativar, exclua e monte de novo." };
+    if (c.status !== "criado" || !c.meta_creative_id) return { erro: "Este anúncio ainda não foi publicado: edite direto nos campos." };
+    if ((c.tipo === "video" && (!c.meta_video_id || !c.meta_thumb_url)) || (c.tipo === "imagem" && !c.meta_image_hash))
+      return { erro: "Não encontrei a mídia deste anúncio na Meta. Envie o arquivo de novo como anúncio novo." };
+    const { data: todos } = await admin.from("criativos_assistente").select("nome, substitui_criativo_id, status").eq("campanha_id", c.campanha_id).eq("organizacao_id", orgId);
+    if ((todos ?? []).some((x) => x.substitui_criativo_id === id && x.status !== "criado")) return { erro: "Já há uma edição deste anúncio esperando publicação, abaixo." };
+    const { error } = await admin.from("criativos_assistente").insert({
+      organizacao_id: orgId,
+      campanha_id: c.campanha_id,
+      ordem: (todos ?? []).length,
+      nome: nomeDaEdicao(c.nome, (todos ?? []).map((x) => x.nome)),
+      tipo: c.tipo,
+      arquivo_path: c.arquivo_path,
+      arquivo_nome: c.arquivo_nome,
+      mime: c.mime,
+      tamanho: c.tamanho,
+      texto: c.texto,
+      titulo: c.titulo,
+      chamada: c.chamada,
+      url_destino: c.url_destino,
+      status: "processado",
+      meta_video_id: c.meta_video_id,
+      meta_image_hash: c.meta_image_hash,
+      meta_thumb_url: c.meta_thumb_url,
+      substitui_criativo_id: id,
+    });
+    if (error) return { erro: error.message };
+    refresh();
+    return { mensagem: "Edição criada abaixo, com os textos atuais. Mude o que quiser, salve e publique." };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+}
+
+/** Publica os anúncios novos (e as edições) de uma campanha ativa: cria em cada conjunto e já põe no ar. */
+export async function publicarNovos(_: Resultado, dados: FormData): Promise<Resultado> {
+  const orgId = String(dados.get("organizacao_id"));
+  const id = String(dados.get("id"));
+  if (dados.get("confirmacao") !== "PUBLICAR") return { erro: "Digite PUBLICAR para confirmar." };
+  try {
+    const { usuario, supabase } = await acessoOrganizacao(orgId, "gestor");
+    const admin = criarClienteAdmin();
+    const { data: c } = await admin.from("campanhas_assistente").select("status").eq("id", id).eq("organizacao_id", orgId).maybeSingle();
+    if (c?.status !== "ativa") return { erro: "Só campanha ativa recebe anúncios novos por aqui." };
+    const { data: criativos } = await admin.from("criativos_assistente").select("id, nome, tipo, texto, titulo, chamada, url_destino, status").eq("campanha_id", id).eq("organizacao_id", orgId);
+    const novos = (criativos ?? []).filter((x) => x.status !== "criado");
+    if (!novos.length) return { erro: "Não há anúncio novo para publicar." };
+    const problemas = problemasDosCriativos((criativos ?? []) as CriativoRascunho[]);
+    if (problemas.length) return { erro: problemas.map((p) => p.texto).join(" ") };
+    await admin.from("campanhas_assistente").update({ erro: null, atualizado_em: agoraIso() }).eq("id", id);
+    const { error } = await admin.rpc("enfileirar_sincronizacao", { p_org: orgId, p_tipo: "meta_publicacao", p_alvo: id, p_modo: "manual" });
+    if (error) return { erro: error.message };
+    await supabase.rpc("registrar_auditoria", { p_org: orgId, p_acao: "campanha.anuncios_novos", p_detalhes: { campanha: id, criativos: novos.map((n) => n.id), por: usuario.id } });
+    refresh();
+    return { mensagem: "Enviado. A criação começa em até 1 minuto; vídeos novos podem levar alguns minutos para a Meta processar. Depois, a Meta analisa cada anúncio antes de veicular." };
   } catch (e) {
     return { erro: mensagem(e) };
   }

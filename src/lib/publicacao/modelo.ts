@@ -183,6 +183,13 @@ export function validarRascunho(
   }
   if (!criativos.length) problemas.push({ campo: "criativos", texto: "Envie pelo menos um criativo (vídeo ou imagem)." });
   if (criativos.length > LIMITE_CRIATIVOS) problemas.push({ campo: "criativos", texto: `No máximo ${LIMITE_CRIATIVOS} criativos por campanha.` });
+  problemas.push(...problemasDosCriativos(criativos));
+  return { rascunho: r, problemas };
+}
+
+/** O que falta em cada criativo (texto, título, botão, nome repetido, destino). */
+export function problemasDosCriativos(criativos: CriativoRascunho[]): Problema[] {
+  const problemas: Problema[] = [];
   const nomes = new Set<string>();
   for (const c of criativos) {
     if (!c.texto.trim()) problemas.push({ campo: `criativo:${c.id}`, texto: `“${c.nome}”: falta o texto principal.` });
@@ -194,7 +201,18 @@ export function validarRascunho(
     const erroDestino = destino ? problemaDestino(destino) : null;
     if (erroDestino) problemas.push({ campo: `criativo:${c.id}`, texto: `“${c.nome}”: a página de destino ${erroDestino}.` });
   }
-  return { rascunho: r, problemas };
+  return problemas;
+}
+
+/** Nome do anúncio que substitui outro (edição): “V1 | Reel” → “V1 | Reel v2”; “… v2” → “… v3”. */
+export function nomeDaEdicao(nome: string, existentes: string[]) {
+  const base = nome.replace(/\s+v(\d+)$/i, "");
+  const atual = Number(nome.match(/\s+v(\d+)$/i)?.[1] ?? 1);
+  const usados = new Set(existentes.map((n) => n.trim().toLowerCase()));
+  for (let v = atual + 1; ; v++) {
+    const candidato = `${base} v${v}`.slice(0, 200);
+    if (!usados.has(candidato.toLowerCase())) return candidato;
+  }
 }
 
 // ───────────────────────────── Objetos da Meta ─────────────────────────────

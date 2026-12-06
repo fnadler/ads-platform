@@ -44,6 +44,19 @@ describe("rascunhos", () => {
     await expect(inserir(`${outra}/${id}/a.mp4`)).rejects.toThrow(/row-level security/);
   });
 
+  it("criativo novo entra em campanha ativa (anúncio novo no ar), mas não em campanha criada e ainda pausada", async () => {
+    const inserir = (id: string) =>
+      como(db, gestor, () =>
+        db.query("insert into public.criativos_assistente (organizacao_id, campanha_id, nome, tipo, arquivo_path) values ($1, $2, 'Novo', 'imagem', $3)", [org, id, `${org}/${id}/n.png`]),
+      );
+    const ativa = (await novaCampanha(gestor, org)).rows[0].id;
+    await db.query("update public.campanhas_assistente set status = 'ativa', meta_campaign_id = '120200000000031', meta_adset_id = '120200000000032' where id = $1", [ativa]);
+    expect((await inserir(ativa)).affectedRows).toBe(1);
+    const criada = (await novaCampanha(gestor, org)).rows[0].id;
+    await db.query("update public.campanhas_assistente set status = 'criada', meta_campaign_id = '120200000000041', meta_adset_id = '120200000000042' where id = $1", [criada]);
+    await expect(inserir(criada)).rejects.toThrow(/row-level security/);
+  });
+
   it("depois de enviada à Meta, ninguém edita nem apaga pela API", async () => {
     const id = (await novaCampanha(gestor, org)).rows[0].id;
     await db.query("update public.campanhas_assistente set status = 'criada', meta_campaign_id = '120200000000001', meta_adset_id = '120200000000002' where id = $1", [id]);

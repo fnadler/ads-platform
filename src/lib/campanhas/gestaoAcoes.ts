@@ -8,14 +8,17 @@ import { acessoOrganizacao } from "@/lib/auth/sessao";
 import { lerSegredo, type SegredoMeta } from "@/lib/conexoes/segredos";
 import { moeda as formatarMoeda } from "@/lib/formato";
 import { ClienteMetaEscrita } from "@/lib/integracoes/metaEscrita";
+import { CAMPOS_CONJUNTO_COPIA, payloadTrocaEvento, type ConjuntoVivo } from "@/lib/publicacao/ajustes";
 import { BUCKET_UPLOADS } from "@/lib/publicacao/job";
-import { horarioComFuso, menorUnidade } from "@/lib/publicacao/modelo";
+import { EVENTOS, horarioComFuso, menorUnidade, Rascunho } from "@/lib/publicacao/modelo";
+import { prontoParaUsar, targetingDoPublico, type Publico } from "@/lib/publicos/modelo";
 import { rotaOrg } from "@/lib/rotas";
 import { criarClienteAdmin } from "@/lib/supabase/admin";
-import { checarFim, checarVerba, erroAoExcluir, planoTransferencia, removido, semGasto, statusAnuncioDepois, type EstruturaConjunto, type Orcamento, type TipoVerba } from "./gestao";
+import { checarFim, checarVerba, erroAoExcluir, planoTransferencia, removido, resumirPublico, semGasto, statusAnuncioDepois, type EstruturaConjunto, type Orcamento, type TipoVerba } from "./gestao";
 
 // Gestão da campanha pela plataforma (Gerenciar › campanha): pausar e reativar conjunto e anúncio, mudar verba,
-// data de fim e nome, passar verba de uma campanha para outra e excluir campanha, conjunto ou anúncio. Vale para as duas origens (montada aqui ou
+// data de fim e nome, passar verba de uma campanha para outra, excluir campanha, conjunto ou anúncio, trocar o
+// evento de otimização (recria o conjunto) e trocar o público (só nas montadas aqui). Vale para as duas origens (montada aqui ou
 // criada no Gerenciador), sempre em campanha que a leitura da conta DESTA organização trouxe — o objeto
 // pedido precisa estar na estrutura lida (meta_conjuntos, meta_anuncios) e pertencer à campanha. Só gestor,
 // sempre com confirmação na tela, teto de verba da organização, registro em operacoes_meta (o que foi enviado)
@@ -31,10 +34,11 @@ const somar = (linhas: Array<{ gasto: number | string }> | null) => (linhas ?? [
 type Admin = ReturnType<typeof criarClienteAdmin>;
 
 /**
- * paraExcluir: a campanha montada aqui pode ser excluída antes da primeira ativação (criada pausada, ou com
- * erro no meio da criação), e mesmo antes da primeira leitura da estrutura — a posse vem do assistente.
+ * antesDeAtivar: a campanha montada aqui pode ser excluída (ou ter o evento e o público trocados) antes da
+ * primeira ativação — criada pausada, ou com erro no meio da criação — e mesmo antes da primeira leitura da
+ * estrutura: a posse vem do assistente.
  */
-async function contexto(orgId: string, metaCampaignId: string, { paraExcluir = false } = {}) {
+async function contexto(orgId: string, metaCampaignId: string, { antesDeAtivar = false } = {}) {
   if (!/^\d+$/.test(metaCampaignId)) throw new Error("Campanha inválida.");
   const { usuario, supabase } = await acessoOrganizacao(orgId, "gestor");
   const admin = criarClienteAdmin();
@@ -53,13 +57,13 @@ async function contexto(orgId: string, metaCampaignId: string, { paraExcluir = f
   ]);
   const campanha =
     lida ??
-    (paraExcluir && montada?.account_id
+    (antesDeAtivar && montada?.account_id
       ? { account_id: montada.account_id as string, campaign_id: metaCampaignId, nome: montada.nome as string, effective_status: null, orcamento_total: null, fim: null }
       : null);
   if (!campanha) throw new Error("A estrutura desta campanha ainda não foi lida da Meta. Peça uma nova leitura e tente de novo em alguns minutos.");
   if (removido(campanha.effective_status)) throw new Error("Esta campanha já foi excluída ou arquivada na Meta.");
   // Montada aqui e ainda não ativada: a primeira ativação liga tudo de uma vez (outro fluxo, na montagem).
-  if (montada && montada.status !== "ativa" && !(paraExcluir && ["criada", "erro"].includes(montada.status)))
+  if (montada && montada.status !== "ativa" && !(antesDeAtivar && ["criada", "erro"].includes(montada.status)))
     throw new Error(
       ["criando", "ativando"].includes(montada.status)
         ? "A campanha ainda está sendo criada ou ativada na Meta. Espere terminar."
@@ -458,7 +462,7 @@ export async function excluir(_: Resultado, dados: FormData): Promise<Resultado>
   if (String(dados.get("confirmacao") ?? "").trim().toUpperCase() !== "EXCLUIR") return { erro: "Digite EXCLUIR para confirmar." };
   let voltarParaLista = false;
   try {
-    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")), { paraExcluir: objeto === "campanha" });
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")), { antesDeAtivar: objeto === "campanha" });
     const org = ctx.orgId;
     const agora = new Date().toISOString();
 
@@ -512,4 +516,198 @@ export async function excluir(_: Resultado, dados: FormData): Promise<Resultado>
   // Fora do try: o redirect do Next funciona lançando um erro próprio.
   if (voltarParaLista) redirect(rotaOrg(slug, "/campanhas"));
   return null;
+}
+
+// ───────────────────────────── Trocar o evento de otimização ─────────────────────────────
+
+/** Conjuntos montados aqui (para a posse antes da primeira leitura e para manter o assistente em dia). */
+async function conjuntosMontados(ctx: Contexto) {
+  if (!ctx.montada) return [];
+  const { data } = await ctx.admin.from("conjuntos_assistente").select("id, meta_adset_id, publico_id").eq("organizacao_id", ctx.orgId).eq("campanha_id", ctx.montada.id);
+  return data ?? [];
+}
+
+/**
+ * A Meta não deixa trocar o evento de um conjunto publicado. Aqui: cria um conjunto igual com o evento novo
+ * (mesmo público, datas e atribuição; orçamento total leva o que falta gastar), copia os anúncios (mesmos
+ * criativos), liga o que estava ligado e exclui o antigo. Se a cópia falhar no meio, desfaz o conjunto novo.
+ * Vale antes da primeira ativação também (aí tudo fica pausado, para a ativação da montagem).
+ */
+export async function trocarEvento(_: Resultado, dados: FormData): Promise<Resultado> {
+  const alvo = String(dados.get("alvo"));
+  const evento = String(dados.get("evento"));
+  if (!(evento in EVENTOS)) return { erro: "Escolha o evento." };
+  try {
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")), { antesDeAtivar: true });
+    const org = ctx.orgId;
+    const montados = await conjuntosMontados(ctx);
+    const lido = ctx.conjuntos.find((c) => c.adset_id === alvo);
+    if (lido && removido(lido.effective_status)) return { erro: "Este conjunto foi excluído ou arquivado na Meta." };
+    if (!lido && !montados.some((m) => m.meta_adset_id === alvo)) return { erro: "Este conjunto não é desta campanha." };
+
+    const original = await ctx.meta.get<ConjuntoVivo>(alvo, { fields: CAMPOS_CONJUNTO_COPIA });
+    const gasto = somar((await ctx.admin.from("meta_anuncio_dia").select("gasto").eq("organizacao_id", org).eq("adset_id", alvo)).data);
+    const plano = payloadTrocaEvento(original, ctx.metaCampaignId, evento, gasto, ctx.moeda, new Date());
+    if ("erro" in plano) return { erro: plano.erro };
+    const { data: doConjunto } = await ctx.meta.get<{ data?: Array<{ id: string; name?: string; status?: string; creative?: { id?: string } }> }>(`${alvo}/ads`, {
+      fields: "id,name,status,creative{id}",
+      limit: "100",
+    });
+    const anuncios = (doConjunto ?? []).filter((a) => a.creative?.id && a.status !== "DELETED" && a.status !== "ARCHIVED");
+    if (!anuncios.length) return { erro: "O conjunto não tem anúncios para levar ao conjunto novo." };
+
+    const conta = ctx.campanha.account_id;
+    await ctx.meta.criar(conta, "adsets", plano.payload, true); // a Meta confere antes de criar
+    const criado = await ctx.meta.criar(conta, "adsets", plano.payload);
+    if (!criado.id) throw new Error("A Meta não devolveu o id do conjunto novo.");
+    const novoId = criado.id;
+    const ligar = original.status === "ACTIVE" && (!ctx.montada || ctx.montada.status === "ativa");
+    const pares: Array<{ antigo: string; novo: string; ligado: boolean }> = [];
+    try {
+      for (const a of anuncios) {
+        const ad = await ctx.meta.criar(conta, "ads", { name: a.name ?? "Anúncio", adset_id: novoId, creative: { creative_id: a.creative!.id }, status: "PAUSED" });
+        if (!ad.id) throw new Error(`A Meta não devolveu o id do anúncio ${a.name ?? a.id}.`);
+        pares.push({ antigo: a.id, novo: ad.id, ligado: a.status === "ACTIVE" });
+      }
+      if (ligar) {
+        for (const p of pares.filter((x) => x.ligado)) await ctx.meta.ativar(p.novo);
+        await ctx.meta.ativar(novoId);
+      }
+    } catch (e) {
+      const desfeito = await ctx.meta
+        .excluir(novoId)
+        .then(() => true)
+        .catch(() => false);
+      return {
+        erro: `Não consegui levar os anúncios para o conjunto novo: ${mensagem(e)} ${desfeito ? "O conjunto novo foi desfeito; o antigo continua como estava." : "Atenção: o conjunto novo ficou pausado na Meta; exclua-o aqui."}`,
+      };
+    }
+    let aviso = "";
+    try {
+      await ctx.meta.excluir(alvo);
+    } catch (e) {
+      aviso = ` Atenção: o conjunto antigo não foi excluído (${mensagem(e)}). Pause ou exclua o antigo aqui, para os dois não ficarem no ar.`;
+    }
+
+    // Leitura local na hora (a releitura da conta confirma em 2 minutos).
+    const agora = new Date().toISOString();
+    const verbaNova = plano.payload as { lifetime_budget?: number; daily_budget?: number; start_time?: string; end_time?: string };
+    const unidade = menorUnidade(1, ctx.moeda) || 1;
+    await ctx.admin.from("meta_conjuntos").upsert({
+      organizacao_id: org,
+      account_id: conta,
+      adset_id: novoId,
+      campaign_id: ctx.metaCampaignId,
+      nome: original.name ?? lido?.nome ?? null,
+      status: ligar ? "ACTIVE" : "PAUSED",
+      effective_status: ligar ? "ACTIVE" : "PAUSED",
+      orcamento_diario: verbaNova.daily_budget ? verbaNova.daily_budget / unidade : null,
+      orcamento_total: verbaNova.lifetime_budget ? verbaNova.lifetime_budget / unidade : null,
+      inicio: verbaNova.start_time ?? null,
+      fim: verbaNova.end_time ?? null,
+      otimizacao: "OFFSITE_CONVERSIONS",
+      evento,
+      publico: resumirPublico(original.targeting),
+      lido_em: agora,
+    });
+    if (!aviso) {
+      await ctx.admin.from("meta_conjuntos").update({ status: "DELETED", effective_status: "DELETED", lido_em: agora }).eq("organizacao_id", org).eq("adset_id", alvo);
+      await ctx.admin.from("meta_anuncios").update({ status: "DELETED", atualizado_em: agora }).eq("organizacao_id", org).eq("adset_id", alvo);
+    }
+    for (const p of pares) {
+      const { data: velho } = await ctx.admin.from("meta_anuncios").select("*").eq("organizacao_id", org).eq("ad_id", p.antigo).maybeSingle();
+      if (velho)
+        await ctx.admin
+          .from("meta_anuncios")
+          .upsert({ ...velho, ad_id: p.novo, adset_id: novoId, status: ligar && p.ligado ? "PENDING_REVIEW" : "PAUSED", atualizado_em: agora }, { onConflict: "organizacao_id,account_id,ad_id" });
+    }
+    // Montada aqui: o assistente passa a apontar para o conjunto e os anúncios novos (a ativação e os testes usam).
+    const montado = montados.find((m) => m.meta_adset_id === alvo);
+    if (montado && ctx.montada) {
+      await ctx.admin.from("conjuntos_assistente").update({ meta_adset_id: novoId }).eq("id", montado.id);
+      for (const p of pares) await ctx.admin.from("anuncios_assistente").update({ meta_ad_id: p.novo }).eq("organizacao_id", org).eq("conjunto_id", montado.id).eq("meta_ad_id", p.antigo);
+      const r = (ctx.montada.rascunho ?? {}) as Record<string, unknown>;
+      await ctx.admin
+        .from("campanhas_assistente")
+        .update({
+          ...(ctx.montada.meta_adset_id === alvo ? { meta_adset_id: novoId } : {}),
+          ...(montados.length === 1 ? { rascunho: { ...r, evento } } : {}),
+          atualizado_em: agora,
+        })
+        .eq("id", ctx.montada.id);
+    }
+    await auditar(ctx, "conjunto.evento_trocado", { conjunto_antigo: alvo, conjunto_novo: novoId, evento, anuncios: pares });
+    await refletir(ctx.admin, org, conta);
+    const nomeEvento = EVENTOS[evento as keyof typeof EVENTOS];
+    return {
+      mensagem: `Conjunto recriado otimizando para “${nomeEvento}”, com ${pares.length === 1 ? "o anúncio" : `os ${pares.length} anúncios`} de antes.${
+        ligar ? " A Meta analisa os anúncios de novo e recomeça o aprendizado." : " Ficou pausado, como estava."
+      }${aviso}`,
+    };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
+}
+
+// ───────────────────────────── Trocar o público ─────────────────────────────
+
+/**
+ * Novo público e exclusões de um conjunto montado aqui, com o mesmo modelo da montagem (público salvo ou o
+ * “público rápido” da campanha). A Meta recomeça o aprendizado. Campanha do Gerenciador: no Gerenciador.
+ */
+export async function trocarPublico(_: Resultado, dados: FormData): Promise<Resultado> {
+  const alvo = String(dados.get("alvo"));
+  const escolhido = String(dados.get("publico") ?? "rapido");
+  const excluirIds = dados.getAll("excluir").map(String);
+  try {
+    const ctx = await contexto(String(dados.get("organizacao_id")), String(dados.get("campanha")), { antesDeAtivar: true });
+    if (!ctx.montada) return { erro: "O público de campanhas criadas no Gerenciador ainda é mudado no Gerenciador." };
+    const montados = await conjuntosMontados(ctx);
+    const montado = montados.find((m) => m.meta_adset_id === alvo);
+    const lido = ctx.conjuntos.find((c) => c.adset_id === alvo);
+    if (!montado) return { erro: "Este conjunto não foi montado aqui: mude o público no Gerenciador." };
+    if (lido && removido(lido.effective_status)) return { erro: "Este conjunto foi excluído ou arquivado na Meta." };
+
+    const { data: lista } = await ctx.admin.from("publicos").select("id, nome, tipo, definicao, meta_audience_id, meta_tamanho, situacao").eq("organizacao_id", ctx.orgId);
+    const publicos = (lista ?? []) as Publico[];
+    const porId = new Map(publicos.map((p) => [p.id, p]));
+    const publico = escolhido === "rapido" ? null : (porId.get(escolhido) ?? null);
+    if (escolhido !== "rapido" && !publico) return { erro: "Público não encontrado." };
+    const motivo = publico ? prontoParaUsar(publico) : null;
+    if (motivo) return { erro: motivo };
+    const excluidos: Publico[] = [];
+    for (const id of excluirIds) {
+      const p = porId.get(id);
+      if (!p || p.tipo === "detalhado") return { erro: "Só públicos de clientes, site ou semelhantes podem ser excluídos." };
+      if (!p.meta_audience_id) return { erro: `“${p.nome}” ainda não foi criado na Meta.` };
+      if (p.id === publico?.id) return { erro: `“${p.nome}” está ao mesmo tempo incluído e excluído.` };
+      excluidos.push(p);
+    }
+    const r = Rascunho.safeParse(ctx.montada.rascunho);
+    const rapido = r.success
+      ? { paises: r.data.paises, idade_min: r.data.idade_min, idade_max: r.data.idade_max, advantage: r.data.publico_advantage }
+      : { paises: ["BR"], idade_min: 18, idade_max: 65, advantage: true };
+    const targeting = targetingDoPublico(
+      publico,
+      rapido,
+      excluidos.map((p) => p.meta_audience_id!),
+    );
+    await ctx.meta.atualizar(alvo, { targeting });
+
+    // Resumo local com os nomes (a Meta devolve os nomes na próxima leitura).
+    const nomes = new Map(publicos.filter((p) => p.meta_audience_id).map((p) => [p.meta_audience_id!, p.nome]));
+    const comNomes = JSON.parse(JSON.stringify(targeting)) as { custom_audiences?: Array<{ id: string; name?: string }>; excluded_custom_audiences?: Array<{ id: string; name?: string }> };
+    for (const lista of [comNomes.custom_audiences, comNomes.excluded_custom_audiences]) for (const x of lista ?? []) x.name = nomes.get(x.id) ?? x.id;
+    await ctx.admin.from("meta_conjuntos").update({ publico: resumirPublico(comNomes) }).eq("organizacao_id", ctx.orgId).eq("adset_id", alvo);
+    await ctx.admin.from("conjuntos_assistente").update({ publico_id: publico?.id ?? null }).eq("id", montado.id);
+    await auditar(ctx, "conjunto.publico_trocado", { conjunto: alvo, publico: publico?.id ?? "rapido", excluir: excluirIds });
+    await refletir(ctx.admin, ctx.orgId, ctx.campanha.account_id);
+    return {
+      mensagem: `Público de “${lido?.nome ?? alvo}” trocado para ${publico ? `“${publico.nome}”` : "o público rápido"}${
+        excluidos.length ? `, excluindo ${excluidos.map((p) => `“${p.nome}”`).join(" e ")}` : ", sem exclusões"
+      }. A Meta recomeça o aprendizado do conjunto.`,
+    };
+  } catch (e) {
+    return { erro: mensagem(e) };
+  }
 }

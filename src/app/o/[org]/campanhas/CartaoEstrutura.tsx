@@ -3,6 +3,7 @@ import Link from "next/link";
 import { Formulario } from "@/components/Formulario";
 import { Aviso, Cartao, Etiqueta, type Tom } from "@/components/ui";
 import { orcamentosDaCampanha, paraCampoLocal, podePausar, podeReativar, removido, semGasto, textoPublico, type EstruturaCampanha, type EstruturaConjunto, type Orcamento } from "@/lib/campanhas/gestao";
+import { idsPorNome, opcoesDePublico } from "@/lib/campanhas/opcoesPublico";
 import { ROTULO_VEICULACAO } from "@/lib/campanhas/veiculacao";
 import { dataHora, moeda } from "@/lib/formato";
 import { sincronizarConta } from "@/lib/jobs/acoes";
@@ -158,6 +159,12 @@ export async function CartaoEstrutura({
   const orcamentos = orcamentosDaCampanha(c, conjuntos, gastoCampanha, gastoJ);
   const daCampanha = orcamentos.find((o) => o.objeto === "campanha") ?? null;
   const destinos = agir && orcamentos.length ? await outrosOrcamentos(supabase, org.id, metaCampaignId) : [];
+  // Montada aqui: o público de cada conjunto pode ser trocado com os públicos salvos da organização.
+  const { data: montada } = await supabase.from("campanhas_assistente").select("id").eq("organizacao_id", org.id).eq("meta_campaign_id", metaCampaignId).maybeSingle();
+  const [opcoes, { data: montados }] = montada && agir
+    ? await Promise.all([opcoesDePublico(supabase, org.id), supabase.from("conjuntos_assistente").select("meta_adset_id, publico_id").eq("campanha_id", montada.id)])
+    : [[], { data: [] as Array<{ meta_adset_id: string | null; publico_id: string | null }> }];
+  const publicoDe = new Map((montados ?? []).map((m) => [m.meta_adset_id, m.publico_id] as const));
   const f = (v: number | null) => moeda(v, org.moeda);
   const verbaTexto = (o: Orcamento) => `${f(o.valor)}${o.tipo === "diario" ? " por dia" : " no total"}`;
   const quando = (iso: string | null) => (iso ? dataHora(iso, org.fuso) : null);
@@ -291,6 +298,35 @@ export async function CartaoEstrutura({
                     pedido={{ tipo: "fim", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, atual: paraCampoLocal(j.fim, org.fuso), conjuntos: 1, total: totalDoConjunto }}
                   />
                   <BotaoGestao ctx={ctx} rotulo="Trocar nome" variante="fantasma" pedido={{ tipo: "nome", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? "" }} />
+                  {j.otimizacao === "OFFSITE_CONVERSIONS" && seus.some((a) => !removido(a.status)) && (
+                    <BotaoGestao
+                      ctx={ctx}
+                      rotulo="Trocar evento"
+                      pedido={{
+                        tipo: "evento",
+                        alvo: j.adset_id,
+                        nome: j.nome ?? j.adset_id,
+                        atual: j.evento,
+                        anuncios: vivosNoConjunto.length,
+                        ligado: j.status === "ACTIVE",
+                        orcamentoTotal: Number(j.orcamento_total) > 0,
+                      }}
+                    />
+                  )}
+                  {publicoDe.has(j.adset_id) && (
+                    <BotaoGestao
+                      ctx={ctx}
+                      rotulo="Trocar público"
+                      pedido={{
+                        tipo: "publico",
+                        alvo: j.adset_id,
+                        nome: j.nome ?? j.adset_id,
+                        opcoes,
+                        atual: publicoDe.get(j.adset_id) ?? "rapido",
+                        excluidos: idsPorNome(opcoes, (j.publico as { excluidos?: string[] }).excluidos),
+                      }}
+                    />
+                  )}
                   {vivos.length > 1 && (
                     <BotaoGestao ctx={ctx} rotulo="Excluir conjunto" variante="perigo" pedido={{ tipo: "excluir", objeto: "conjunto", alvo: j.adset_id, nome: j.nome ?? j.adset_id, semGasto: false }} />
                   )}

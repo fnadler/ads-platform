@@ -9,9 +9,21 @@ import { exigirGestao, temPapel } from "@/lib/auth/sessao";
 import { carregarMetas } from "@/lib/campanhas/metas";
 import { situacaoPelosAnuncios, veiculacaoPelosAnuncios } from "@/lib/campanhas/veiculacao";
 import { dataHora, moeda } from "@/lib/formato";
-import { ativarCampanha, copiarTextosParaTodos, enviarParaMeta, excluirRascunho, removerCriativo, salvarCriativo, salvarRascunho, validarNaMeta } from "@/lib/publicacao/acoes";
+import {
+  ativarCampanha,
+  copiarTextosParaTodos,
+  enviarParaMeta,
+  excluirRascunho,
+  prepararEdicao,
+  publicarNovos,
+  removerCriativo,
+  salvarCriativo,
+  salvarRascunho,
+  validarNaMeta,
+} from "@/lib/publicacao/acoes";
 import { BUCKET_UPLOADS } from "@/lib/publicacao/job";
-import { CHAMADAS, EVENTOS, validarRascunho, type ConfigPublicacao, type CriativoRascunho } from "@/lib/publicacao/modelo";
+import { opcoesDePublico } from "@/lib/campanhas/opcoesPublico";
+import { CHAMADAS, EVENTOS, problemasDosCriativos, validarRascunho, type ConfigPublicacao, type CriativoRascunho } from "@/lib/publicacao/modelo";
 import { TIPOS_PUBLICO, type Publico } from "@/lib/publicos/modelo";
 import { rotaDesempenho, rotaOrg } from "@/lib/rotas";
 import { SITUACAO_CAMPANHA } from "../situacao";
@@ -44,7 +56,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
     supabase.from("config_publicacao").select("*").eq("organizacao_id", org.id).maybeSingle(),
     supabase.from("operacoes_meta").select("criado_em, caminho, validacao, status_http, resposta").eq("campanha_id", id).order("criado_em", { ascending: false }).limit(30),
     supabase.from("publicos").select("id, nome, tipo, definicao, meta_audience_id, meta_tamanho, situacao").eq("organizacao_id", org.id).order("nome"),
-    supabase.from("conjuntos_assistente").select("id, nome, meta_adset_id").eq("campanha_id", id).order("ordem"),
+    supabase.from("conjuntos_assistente").select("id, nome, meta_adset_id, publico_id").eq("campanha_id", id).order("ordem"),
   ]);
   if (!c) notFound();
   // Depois da primeira ativação, a veiculação real (lida da Meta) é o que vale: no ar, pausada, encerrada.
@@ -63,6 +75,8 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
   // A campanha (verba, datas, público) só muda antes de o conjunto existir na Meta; cada criativo, até virar
   // anúncio. Com erro no meio da criação, dá para corrigir o que ainda não foi criado e tentar de novo.
   const aberta = gestor && ["rascunho", "erro"].includes(c.status);
+  // Campanha no ar: recebe anúncios novos e edições (criativo novo com a mesma mídia), publicados num passo próprio.
+  const aceitaNovos = gestor && c.status === "ativa";
   const editavel = aberta && !c.meta_adset_id;
   const r = c.rascunho as Record<string, unknown>;
   const lista = (criativos ?? []) as Array<
@@ -71,6 +85,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
       status: string;
       erro: string | null;
       meta_creative_id: string | null;
+      substitui_criativo_id: string | null;
     }
   >;
   const cfg: ConfigPublicacao | null = config ? { ...config, teto_verba_diaria: Number(config.teto_verba_diaria) } : null;
@@ -110,6 +125,17 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
         </div>
       </div>
     ) : null;
+  const pendentes = aceitaNovos ? lista.filter((x) => x.status !== "criado") : [];
+  const problemasNovos = pendentes.length ? problemasDosCriativos(lista) : [];
+  const { data: publicando } = pendentes.length
+    ? await supabase.from("sincronizacoes").select("id").eq("organizacao_id", org.id).eq("tipo", "meta_publicacao").eq("alvo", id).in("status", ["na_fila", "rodando"]).limit(1)
+    : { data: [] };
+  const criandoNovos = !!publicando?.length;
+  const nomePorId = new Map(lista.map((x) => [x.id, x.nome]));
+  // Antes da primeira ativação: trocar evento e público de cada conjunto direto aqui (a Meta não deixa editar o evento).
+  const ajustarConjuntos = gestor && c.status === "criada" && !!c.meta_campaign_id && publicacao?.status === "ativa";
+  const opcoesPublico = ajustarConjuntos ? await opcoesDePublico(supabase, org.id) : [];
+  const ctxGestao: ContextoGestao | null = c.meta_campaign_id ? { orgId: org.id, campanha: c.meta_campaign_id, moeda: org.moeda, fuso: org.fuso, teto: 0, slug } : null;
   const linkGerenciador =
     c.meta_campaign_id && c.account_id
       ? `https://adsmanager.facebook.com/adsmanager/manage/campaigns?act=${String(c.account_id).replace("act_", "")}&selected_campaign_ids=${c.meta_campaign_id}`
@@ -159,9 +185,38 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
                   <div className="sobrancelha mb-1.5">{conjuntos.length === 1 ? "Conjunto" : `${conjuntos.length} conjuntos (um por público)`}</div>
                   <ul className="flex flex-col gap-1">
                     {conjuntos.map((cj) => (
-                      <li key={cj.id} className="flex items-center gap-2">
+                      <li key={cj.id} className="flex flex-wrap items-center gap-2">
                         <Etiqueta tom={cj.meta_adset_id ? "ok" : "info"}>{cj.meta_adset_id ? "Criado" : "Pendente"}</Etiqueta>
                         <span className="text-ink">{cj.nome}</span>
+                        {ajustarConjuntos && ctxGestao && cj.meta_adset_id && (
+                          <span className="flex flex-wrap gap-2">
+                            <BotaoGestao
+                              ctx={ctxGestao}
+                              rotulo="Trocar evento"
+                              pedido={{
+                                tipo: "evento",
+                                alvo: cj.meta_adset_id,
+                                nome: cj.nome,
+                                atual: String(r.evento ?? ""),
+                                anuncios: lista.length,
+                                ligado: false,
+                                orcamentoTotal: r.tipo_orcamento === "total" && conjuntos.length === 1,
+                              }}
+                            />
+                            <BotaoGestao
+                              ctx={ctxGestao}
+                              rotulo="Trocar público"
+                              pedido={{
+                                tipo: "publico",
+                                alvo: cj.meta_adset_id,
+                                nome: cj.nome,
+                                opcoes: opcoesPublico,
+                                atual: cj.publico_id ?? "rapido",
+                                excluidos: [...excluidos].filter((x) => opcoesPublico.some((o) => o.id === x && o.excluivel)),
+                              }}
+                            />
+                          </span>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -391,15 +446,29 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
 
         <Cartao titulo="2. Criativos" descricao="Cada arquivo vira um anúncio. O nome do anúncio é o que aparece no painel de Desempenho: use o gancho (ex.: “A1 | B gaveta”).">
           <div className="flex flex-col gap-4">
-            {aberta && <EnviarArquivos orgId={org.id} campanhaId={id} />}
+            {(aberta || aceitaNovos) && (
+              <>
+                {aceitaNovos && (
+                  <p className="text-sm text-ink-2">
+                    Campanha no ar: envie arquivos para anúncios novos, ou use “Editar texto” num anúncio publicado. O que estiver novo é publicado de uma vez, no fim desta página.
+                  </p>
+                )}
+                <EnviarArquivos orgId={org.id} campanhaId={id} />
+              </>
+            )}
             {lista.map((x, i) => (
               <div key={x.id} className="grid gap-4 border-t border-line pt-5 sm:grid-cols-[140px_1fr]">
                 <div className="flex flex-col gap-1">
                   <MiniaturaCriativo src={previa.get(x.arquivo_path)} tipo={x.tipo} cor={corAnuncio(i)} controles className="w-full" />
                   {c.status !== "rascunho" && <span className={`text-xs ${x.status === "erro" ? "text-err" : "text-ink-2"}`}>{x.erro ?? SITUACAO_CRIATIVO[x.status]}</span>}
                 </div>
-                {aberta && !x.meta_creative_id ? (
+                {(aberta || aceitaNovos) && !x.meta_creative_id ? (
                   <div className="flex flex-col gap-2">
+                    {x.substitui_criativo_id && (
+                      <p className="text-sm text-ink-2">
+                        Edição de “{nomePorId.get(x.substitui_criativo_id) ?? "anúncio publicado"}”: ao publicar, este anúncio entra no ar e o anterior é pausado.
+                      </p>
+                    )}
                     <Formulario acao={salvarCriativo} rotulo="Salvar anúncio" variante="secundario" className="grid gap-2">
                       {hidden}
                       <input type="hidden" name="id" value={x.id} />
@@ -446,13 +515,22 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
                     </div>
                   </div>
                 ) : (
-                  <div className="text-sm">
+                  <div className="flex flex-col gap-2 text-sm">
+                    <div>
                     <div className="font-medium">{x.nome}</div>
                     <p className="mt-1 whitespace-pre-line text-ink-2">{x.texto}</p>
                     <p className="mt-1">
                       <strong>{x.titulo}</strong> · {CHAMADAS[x.chamada as keyof typeof CHAMADAS] ?? x.chamada}
                     </p>
                     {x.url_destino && <p className="mt-1 truncate text-xs text-ink-3">Destino: {x.url_destino}</p>}
+                    {x.substitui_criativo_id && <p className="mt-1 text-xs text-ink-3">Substituiu “{nomePorId.get(x.substitui_criativo_id) ?? "anúncio anterior"}”.</p>}
+                    </div>
+                    {aceitaNovos && x.status === "criado" && !lista.some((y) => y.substitui_criativo_id === x.id && y.status !== "criado") && (
+                      <Formulario acao={prepararEdicao} rotulo="Editar texto" variante="secundario">
+                        {hidden}
+                        <input type="hidden" name="id" value={x.id} />
+                      </Formulario>
+                    )}
                   </div>
                 )}
               </div>
@@ -460,6 +538,42 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
             {!lista.length && !aberta && <p className="text-sm text-ink-2">Sem criativos.</p>}
           </div>
         </Cartao>
+
+        {aceitaNovos && pendentes.length > 0 && (
+          <Cartao
+            titulo="Publicar anúncios novos"
+            descricao="Cada anúncio novo é criado em cada conjunto no ar da campanha e já entra no ar, depois da análise da Meta. Nas edições, o anúncio anterior é pausado."
+          >
+            <div className="flex flex-col gap-4 text-sm">
+              {criandoNovos && <AtualizarSozinho />}
+              {criandoNovos ? (
+                <Aviso>Criando na Meta. Esta página se atualiza sozinha; vídeos novos podem levar alguns minutos para a Meta processar.</Aviso>
+              ) : problemasNovos.length ? (
+                <Aviso tom="alerta">
+                  <div className="font-medium">Falta resolver:</div>
+                  <ul className="mt-1 list-disc pl-5">
+                    {problemasNovos.map((p, i) => (
+                      <li key={i}>{p.texto}</li>
+                    ))}
+                  </ul>
+                </Aviso>
+              ) : (
+                <Formulario acao={publicarNovos} rotulo="Publicar" variante="peso" className="flex flex-col gap-3 rounded-lg border border-line bg-surface-2 p-4">
+                  {hidden}
+                  <ul className="list-disc pl-5">
+                    {pendentes.map((x) => (
+                      <li key={x.id}>
+                        {x.nome}
+                        {x.substitui_criativo_id ? ` (substitui “${nomePorId.get(x.substitui_criativo_id) ?? "anúncio anterior"}”)` : " (novo)"}
+                      </li>
+                    ))}
+                  </ul>
+                  <Campo rotulo="Digite PUBLICAR para confirmar" name="confirmacao" autoComplete="off" required />
+                </Formulario>
+              )}
+            </div>
+          </Cartao>
+        )}
 
         {aberta && (
           <Cartao titulo="3. Revisar e criar" descricao="O sistema cria campanha, conjunto e anúncios na Meta, todos pausados. Nada é gasto até você ativar.">
