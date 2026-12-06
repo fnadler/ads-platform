@@ -2,7 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import { Formulario } from "@/components/Formulario";
-import { IconeChevron, IconeExterno } from "@/components/Icones";
+import { IconeChevron, IconeExterno, IconeRelogio, IconeSincronizar } from "@/components/Icones";
 import { Aviso, Cartao, corAnuncio, Etiqueta, Indicador, Indicadores, type Tom } from "@/components/ui";
 import { orcamentosDaCampanha, paraCampoLocal, podePausar, podeReativar, removido, semGasto, textoPublico, type EstruturaCampanha, type EstruturaConjunto, type Orcamento } from "@/lib/campanhas/gestao";
 import { idsPorNome, opcoesDePublico } from "@/lib/campanhas/opcoesPublico";
@@ -199,13 +199,16 @@ interface CriativoMontado {
   tipo: "video" | "imagem";
   arquivo_path: string;
   status: string;
+  substitui_criativo_id: string | null;
+  troca: "agora" | "na_aprovacao" | "expirada";
+  troca_concluida_em: string | null;
 }
 
 /** Montada aqui: anúncio da Meta → criativo (a mídia enviada, que toca na janela, e os textos para editar). */
 async function criativosDosAnuncios(supabase: SupabaseClient, campanhaId: string) {
   const { data: criativos } = await supabase
     .from("criativos_assistente")
-    .select("id, nome, texto, titulo, chamada, url_destino, tipo, arquivo_path, status")
+    .select("id, nome, texto, titulo, chamada, url_destino, tipo, arquivo_path, status, substitui_criativo_id, troca, troca_concluida_em")
     .eq("campanha_id", campanhaId);
   const lista = (criativos ?? []) as CriativoMontado[];
   const porId = new Map(lista.map((c) => [c.id, c]));
@@ -223,7 +226,11 @@ async function criativosDosAnuncios(supabase: SupabaseClient, campanhaId: string
     const { data: assinadas } = await supabase.storage.from(BUCKET_UPLOADS).createSignedUrls(caminhos, 3600);
     for (const x of assinadas ?? []) if (x.path && x.signedUrl) urls.set(x.path, x.signedUrl);
   }
-  return { porAnuncio, urls, nomes: lista.map((c) => c.nome) };
+  // Criativo antigo → a edição que espera a aprovação para pausá-lo.
+  const esperaAprovacao = new Map<string, string>();
+  for (const c of lista)
+    if (c.substitui_criativo_id && c.troca === "na_aprovacao" && !c.troca_concluida_em && c.status !== "erro") esperaAprovacao.set(c.substitui_criativo_id, c.nome);
+  return { porAnuncio, urls, nomes: lista.map((c) => c.nome), esperaAprovacao };
 }
 
 export async function GestaoCampanha({
@@ -348,7 +355,7 @@ export async function GestaoCampanha({
             </ul>
             {podeAgir && accountId && (
               <div>
-                <Formulario acao={sincronizarConta} rotulo="Ler a Meta agora" variante="secundario">
+                <Formulario acao={sincronizarConta} rotulo="Ler a Meta agora" icone={<IconeSincronizar tamanho={16} />} variante="secundario">
                   <input type="hidden" name="organizacao_id" value={org.id} />
                   <input type="hidden" name="account_id" value={accountId} />
                 </Formulario>
@@ -408,7 +415,16 @@ export async function GestaoCampanha({
   const editavelDe = (a: (typeof anuncios)[number]): CriativoEditavel | null => {
     const cr = montagem?.porAnuncio.get(a.ad_id);
     if (!agir || !montadaAqui || !cr || cr.status !== "criado") return null;
-    return { id: cr.id, nome: nomeDaEdicao(cr.nome, montagem?.nomes ?? []), nomeAtual: cr.nome, texto: cr.texto, titulo: cr.titulo, chamada: cr.chamada, url_destino: cr.url_destino };
+    return {
+      id: cr.id,
+      nome: nomeDaEdicao(cr.nome, montagem?.nomes ?? []),
+      nomeAtual: cr.nome,
+      texto: cr.texto,
+      titulo: cr.titulo,
+      chamada: cr.chamada,
+      url_destino: cr.url_destino,
+      comProblema: ["DISAPPROVED", "WITH_ISSUES"].includes(a.status ?? ""),
+    };
   };
 
   const vivos = conjuntos.filter((j) => !removido(j.effective_status));
@@ -505,6 +521,8 @@ export async function GestaoCampanha({
     const outros = vivosNoConjunto.filter((x) => x.ad_id !== a.ad_id && podePausar(x.status)).length;
     const peca = pecaDe(a);
     const editavel = editavelDe(a);
+    const crAtual = montagem?.porAnuncio.get(a.ad_id);
+    const substituto = crAtual && podePausar(a.status) ? montagem?.esperaAprovacao.get(crAtual.id) : undefined;
     const raras: ItemMenu[] = [
       { rotulo: "Trocar nome", pedido: { tipo: "nome", objeto: "anuncio", alvo: a.ad_id, nome: a.nome ?? "" } },
       ...(vivosNoConjunto.length > 1
@@ -534,6 +552,14 @@ export async function GestaoCampanha({
               </div>
             )}
           </div>
+          {substituto && (
+            <p className="flex items-start gap-1.5 text-sm text-ink-2">
+              <IconeRelogio tamanho={16} className="mt-0.5 shrink-0 text-ink-3" />
+              <span>
+                Continua no ar até a Meta aprovar a versão nova, “{substituto}”. Depois é pausado sozinho.
+              </span>
+            </p>
+          )}
           {!!a.motivos_revisao?.length && <MotivosRevisao motivos={a.motivos_revisao} reprovado={a.status === "DISAPPROVED"} editavel={!!editavel} />}
         </div>
       </li>
@@ -746,7 +772,7 @@ export async function GestaoCampanha({
         {podeAgir && accountId && (
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-ink-2">Algo diferente do que está na Meta?</span>
-            <Formulario acao={sincronizarConta} rotulo="Ler a Meta agora" variante="secundario" className="contents">
+            <Formulario acao={sincronizarConta} rotulo="Ler a Meta agora" icone={<IconeSincronizar tamanho={16} />} variante="secundario" className="contents">
               <input type="hidden" name="organizacao_id" value={org.id} />
               <input type="hidden" name="account_id" value={accountId} />
             </Formulario>

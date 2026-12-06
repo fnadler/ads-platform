@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useId, useRef, useState, type ReactNode } from "react";
-import { IconeChevron } from "@/components/Icones";
+import { IconeCalendario, IconeChevron, IconeLapis, IconeLixeira, IconePausa, IconePlay, IconeReticencias, IconeTransferir } from "@/components/Icones";
 import type { Resultado } from "@/components/Formulario";
 import { Modal } from "@/components/Modal";
 import { Aviso, Botao, Campo } from "@/components/ui";
@@ -62,6 +62,15 @@ const tituloDe = (p: Pedido) =>
       ? `Excluir ${NOME_OBJETO[p.objeto]}`
       : TITULO[p.tipo];
 
+/** Um ícone por tipo de ação, igual em todos os botões e menus: pausar, reativar, mudar, data, passar verba, excluir. */
+export function iconeDe(p: Pedido, tamanho = 16): ReactNode {
+  if (p.tipo === "campanha" || p.tipo === "situacao") return p.acao === "pausar" ? <IconePausa tamanho={tamanho} /> : <IconePlay tamanho={tamanho - 4} />;
+  if (p.tipo === "fim") return <IconeCalendario tamanho={tamanho} />;
+  if (p.tipo === "transferir") return <IconeTransferir tamanho={tamanho} />;
+  if (p.tipo === "excluir") return <IconeLixeira tamanho={tamanho} />;
+  return <IconeLapis tamanho={tamanho} />;
+}
+
 /** A janela de uma ação: diz o que vai acontecer na Meta e só então envia. */
 export function JanelaGestao({ pedido, ctx, vez, aoFechar }: { pedido: Pedido | null; ctx: ContextoGestao; vez: number; aoFechar: () => void }) {
   return (
@@ -107,7 +116,7 @@ export function BotaoGestao({
           setAberto(true);
         }}
       >
-        {icone}
+        {icone === undefined ? iconeDe(pedido) : icone}
         {rotulo}
       </Botao>
       <JanelaGestao pedido={aberto ? pedido : null} ctx={ctx} vez={vez} aoFechar={() => setAberto(false)} />
@@ -174,8 +183,9 @@ export function MenuAcoes({ ctx, itens, rotulo = "Mais ações" }: { ctx: Contex
       type="button"
       role="menuitem"
       onClick={() => escolher(i.pedido)}
-      className={`flex min-h-11 w-full items-center rounded-md px-3 text-left text-sm font-medium outline-none hover:bg-surface-2 focus-visible:bg-surface-2 ${i.perigo ? "text-err" : "text-ink"}`}
+      className={`flex min-h-11 w-full items-center gap-2.5 rounded-md px-3 text-left text-sm font-medium outline-none hover:bg-surface-2 focus-visible:bg-surface-2 ${i.perigo ? "text-err" : "text-ink"}`}
     >
+      <span className={i.perigo ? "text-err" : "text-ink-3"}>{iconeDe(i.pedido)}</span>
       {i.rotulo}
     </button>
   );
@@ -189,8 +199,9 @@ export function MenuAcoes({ ctx, itens, rotulo = "Mais ações" }: { ctx: Contex
         aria-controls={id}
         className="inline-flex min-h-11 items-center gap-1.5 rounded-md px-3 text-sm font-[550] text-ink-2 hover:bg-surface-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
       >
+        <IconeReticencias tamanho={16} />
         {rotulo}
-        <IconeChevron tamanho={16} />
+        <IconeChevron tamanho={14} className="text-ink-3" />
       </button>
       <div
         ref={menu}

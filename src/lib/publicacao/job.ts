@@ -39,7 +39,15 @@ interface CriativoLinha extends CriativoRascunho {
   meta_creative_id: string | null;
   meta_ad_id: string | null;
   substitui_criativo_id: string | null;
+  troca: "agora" | "na_aprovacao" | "expirada";
+  troca_concluida_em: string | null;
+  criado_em: string;
 }
+
+/** Alvo do acompanhamento de aprovação (fila separada da publicação, para não segurar publicações novas). */
+export const alvoAprovacao = (campanhaId: string) => `${campanhaId}:aprovacao`;
+const ESPERA_APROVACAO_S = 600;
+const LIMITE_APROVACAO_MS = 72 * 3600_000;
 
 export async function carregarContextoPublicacao(admin: SupabaseClient, organizacaoId: string, campanhaId: string) {
   const [{ data: campanha }, { data: criativos }, { data: config }, { data: org }, { data: conexao }, { data: publicos }] = await Promise.all([
@@ -68,7 +76,9 @@ export async function carregarContextoPublicacao(admin: SupabaseClient, organiza
 }
 
 export async function executarPublicacao(admin: SupabaseClient, s: Sincronizacao, temTempo: () => boolean): Promise<ResultadoJob> {
-  const ctx = await carregarContextoPublicacao(admin, s.organizacao_id, s.alvo);
+  const vigia = s.alvo.endsWith(":aprovacao");
+  const ctx = await carregarContextoPublicacao(admin, s.organizacao_id, vigia ? s.alvo.slice(0, -":aprovacao".length) : s.alvo);
+  if (vigia) return acompanharAprovacao(admin, s, ctx);
   if (ctx.campanha.status === "ativa") return executarAdicao(admin, s, ctx, temTempo);
   const { campanha, criativos, config, fuso, moeda, publicos } = ctx;
   const atualizarCampanha = (campos: Record<string, unknown>) =>
@@ -255,6 +265,7 @@ async function executarAdicao(admin: SupabaseClient, s: Sincronizacao, ctx: Awai
       );
     const jaCriado = new Set((existentes ?? []).filter((x) => x.meta_ad_id).map((x) => `${x.criativo_id}:${x.conjunto_id}`));
     let criados = 0;
+    let aguardarAprovacao = false;
     for (const c of novos) {
       atual = c;
       if (!temTempo()) return { status: "continuar", cursor: { fase: "anuncios" }, linhas: criados };
@@ -270,18 +281,19 @@ async function executarAdicao(admin: SupabaseClient, s: Sincronizacao, ctx: Awai
         await meta.ativar(adId);
         criados++;
       }
-      if (c.substitui_criativo_id) {
-        const { data: antigos } = await admin.from("anuncios_assistente").select("meta_ad_id").eq("organizacao_id", org).eq("criativo_id", c.substitui_criativo_id).not("meta_ad_id", "is", null);
-        for (const a of antigos ?? []) {
-          // Já excluído ou pausado na Meta: segue (a pausa é só para não ficarem os dois no ar).
-          await meta.pausar(a.meta_ad_id!).catch((e) => console.error("[adicao] pausar substituído", a.meta_ad_id, (e as Error).message));
-        }
+      if (c.substitui_criativo_id && c.troca === "na_aprovacao") {
+        aguardarAprovacao = true;
+      } else if (c.substitui_criativo_id) {
+        await pausarSubstituido(admin, meta, org, c.substitui_criativo_id);
+        await atualizarCriativo(c.id, { troca_concluida_em: new Date().toISOString() });
       }
       await atualizarCriativo(c.id, { status: "criado", erro: null });
     }
     await admin.from("campanhas_assistente").update({ erro: null, atualizado_em: new Date().toISOString() }).eq("id", campanha.id);
     // Os anúncios novos aparecem em Conjuntos e anúncios depois da releitura da conta.
     await admin.rpc("enfileirar_sincronizacao", { p_org: org, p_tipo: "meta", p_alvo: accountId, p_modo: "manual", p_atraso: 60 });
+    if (aguardarAprovacao)
+      await admin.rpc("enfileirar_sincronizacao", { p_org: org, p_tipo: "meta_publicacao", p_alvo: alvoAprovacao(campanha.id), p_modo: "manual", p_atraso: ESPERA_APROVACAO_S });
     return { status: "pronto", linhas: criados };
   } catch (e) {
     const texto = e instanceof Error ? e.message : String(e);
@@ -289,4 +301,48 @@ async function executarAdicao(admin: SupabaseClient, s: Sincronizacao, ctx: Awai
     await admin.from("campanhas_assistente").update({ erro: `Anúncios novos: ${texto}`, atualizado_em: new Date().toISOString() }).eq("id", campanha.id);
     throw e;
   }
+}
+
+/** Pausa os anúncios de um criativo substituído. Já excluído ou pausado na Meta: segue (a pausa é só para não ficarem os dois no ar). */
+async function pausarSubstituido(admin: SupabaseClient, meta: ClienteMetaEscrita, org: string, criativoId: string) {
+  const { data: antigos } = await admin.from("anuncios_assistente").select("meta_ad_id").eq("organizacao_id", org).eq("criativo_id", criativoId).not("meta_ad_id", "is", null);
+  for (const a of antigos ?? []) await meta.pausar(a.meta_ad_id!).catch((e) => console.error("[adicao] pausar substituído", a.meta_ad_id, (e as Error).message));
+}
+
+/**
+ * Edições com “pausar quando aprovar”: a cada 10 minutos, lê na Meta a veiculação dos anúncios novos. O primeiro que
+ * estiver ACTIVE (aprovado e veiculando) faz pausar os anúncios do criativo antigo. Sem aprovação em 72 h, desiste: o
+ * antigo continua no ar.
+ */
+async function acompanharAprovacao(admin: SupabaseClient, s: Sincronizacao, ctx: Awaited<ReturnType<typeof carregarContextoPublicacao>>): Promise<ResultadoJob> {
+  const org = s.organizacao_id;
+  const { campanha } = ctx;
+  const esperando = ctx.criativos.filter((c) => c.substitui_criativo_id && c.status === "criado" && c.troca === "na_aprovacao" && !c.troca_concluida_em);
+  if (!esperando.length || campanha.status !== "ativa") return { status: "pronto", linhas: 0 };
+  const meta = new ClienteMetaEscrita({ token: ctx.token, admin, organizacaoId: org, campanhaId: campanha.id, metaCampaignId: campanha.meta_campaign_id, usuarioId: campanha.criado_por });
+  let pausados = 0;
+  let restantes = 0;
+  for (const c of esperando) {
+    if (Date.now() - Date.parse(c.criado_em) > LIMITE_APROVACAO_MS) {
+      await admin.from("criativos_assistente").update({ troca: "expirada" }).eq("id", c.id).eq("organizacao_id", org);
+      continue;
+    }
+    const { data: novos } = await admin.from("anuncios_assistente").select("meta_ad_id").eq("organizacao_id", org).eq("criativo_id", c.id).not("meta_ad_id", "is", null);
+    const situacoes = await Promise.all(
+      (novos ?? []).map((a) =>
+        meta
+          .get<{ effective_status?: string }>(a.meta_ad_id!, { fields: "effective_status" })
+          .then((r) => r.effective_status ?? null)
+          .catch(() => null),
+      ),
+    );
+    if (situacoes.includes("ACTIVE")) {
+      await pausarSubstituido(admin, meta, org, c.substitui_criativo_id!);
+      await admin.from("criativos_assistente").update({ troca_concluida_em: new Date().toISOString() }).eq("id", c.id).eq("organizacao_id", org);
+      pausados++;
+    } else restantes++;
+  }
+  if (pausados && campanha.account_id)
+    await admin.rpc("enfileirar_sincronizacao", { p_org: org, p_tipo: "meta", p_alvo: campanha.account_id, p_modo: "manual", p_atraso: 60 });
+  return restantes ? { status: "continuar", cursor: { fase: "aprovacao" }, linhas: pausados, atrasoSegundos: ESPERA_APROVACAO_S } : { status: "pronto", linhas: pausados };
 }

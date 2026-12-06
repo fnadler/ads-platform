@@ -4,7 +4,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AtualizarSozinho } from "@/components/AtualizarSozinho";
 import { Formulario } from "@/components/Formulario";
-import { IconeExterno, IconeLapis, IconeSeta, IconeVoltar } from "@/components/Icones";
+import { IconeCheck, IconeCopiar, IconeEnviar, IconeExterno, IconeLapis, IconeLixeira, IconePlay, IconeSeta, IconeSincronizar, IconeVoltar, IconeX } from "@/components/Icones";
 import { Aviso, BotaoLink, Campo, Cartao, classeAreaTexto, corAnuncio, Etiqueta, MiniaturaCriativo, Selecao, Tabela, Titulo } from "@/components/ui";
 import { exigirGestao, temPapel } from "@/lib/auth/sessao";
 import { carregarMetas } from "@/lib/campanhas/metas";
@@ -178,12 +178,12 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
         </Formulario>
         <div className="flex flex-wrap gap-2">
           {lista.length > 1 && !x.substitui_criativo_id && (
-            <Formulario acao={copiarTextosParaTodos} rotulo="Usar este texto em todos" variante="fantasma" confirmar="Copiar texto, título e botão deste anúncio para todos os outros?">
+            <Formulario acao={copiarTextosParaTodos} rotulo="Usar este texto em todos" icone={<IconeCopiar tamanho={16} />} variante="fantasma" confirmar="Copiar texto, título e botão deste anúncio para todos os outros?">
               {soOrg}
               <input type="hidden" name="id" value={x.id} />
             </Formulario>
           )}
-          <Formulario acao={removerCriativo} rotulo={x.substitui_criativo_id ? "Desistir da edição" : "Remover"} variante="perigo" confirmar={`Remover “${x.nome}”?`}>
+          <Formulario acao={removerCriativo} rotulo={x.substitui_criativo_id ? "Desistir da edição" : "Remover"} icone={x.substitui_criativo_id ? <IconeX tamanho={16} /> : <IconeLixeira tamanho={16} />} variante="perigo" confirmar={`Remover “${x.nome}”?`}>
             {soOrg}
             <input type="hidden" name="id" value={x.id} />
           </Formulario>
@@ -301,7 +301,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
     ) : null;
   const linhaDuplicar = gestor && (
     <LinhaAcao titulo="Duplicar como rascunho" texto="Cria uma campanha nova com a mesma verba, públicos e anúncios, para ajustar e publicar. Esta não muda.">
-      <Formulario acao={duplicarCampanha} rotulo="Duplicar" variante="secundario" className="flex flex-col items-end gap-2">
+      <Formulario acao={duplicarCampanha} rotulo="Duplicar" icone={<IconeCopiar tamanho={16} />} variante="secundario" className="flex flex-col items-end gap-2">
         {hidden}
         <input type="hidden" name="slug" value={slug} />
       </Formulario>
@@ -378,7 +378,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
                 </ul>
               </Aviso>
             ) : (
-              <Formulario acao={publicarNovos} rotulo="Publicar" variante="peso" className="flex flex-col gap-3 rounded-lg border border-line bg-surface-2 p-4">
+              <Formulario acao={publicarNovos} rotulo="Publicar" icone={<IconeEnviar tamanho={16} />} variante="peso" className="flex flex-col gap-3 rounded-lg border border-line bg-surface-2 p-4">
                 {hidden}
                 <div className="font-[550] text-ink">Publicar {pendentes.length === 1 ? "1 anúncio" : `${pendentes.length} anúncios`}</div>
                 <ul className="list-disc pl-5">
@@ -464,7 +464,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
           >
             <div className="flex flex-col gap-5 text-sm">
               {c.status === "criada" && gestor && (
-                <Formulario acao={ativarCampanha} rotulo="Ativar campanha" variante="peso" className="flex flex-col gap-3 rounded-lg border border-line bg-surface-2 p-4">
+                <Formulario acao={ativarCampanha} rotulo="Ativar campanha" icone={<IconePlay tamanho={16} />} variante="peso" className="flex flex-col gap-3 rounded-lg border border-line bg-surface-2 p-4">
                   {hidden}
                   <p>
                     Ativar liga os anúncios, os públicos e a campanha. O orçamento de <strong>{orcamento}</strong> passa a ser gasto a partir do início programado, depois da análise da Meta.
@@ -689,13 +689,14 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
                   <Formulario
                     acao={enviarParaMeta}
                     rotulo={c.meta_campaign_id ? "Tentar de novo" : "Criar na Meta (pausada)"}
+                    icone={c.meta_campaign_id ? <IconeSincronizar tamanho={16} /> : <IconeEnviar tamanho={16} />}
                     variante="peso"
                     confirmar={c.meta_campaign_id ? "Continuar a criação de onde parou?" : "Criar a campanha na Meta? Ela fica pausada até você ativar."}
                   >
                     {hidden}
                   </Formulario>
                 )}
-                <Formulario acao={validarNaMeta} rotulo="Só conferir com a Meta" variante="secundario">
+                <Formulario acao={validarNaMeta} rotulo="Só conferir com a Meta" icone={<IconeCheck tamanho={16} />} variante="secundario">
                   {hidden}
                 </Formulario>
               </div>
@@ -717,7 +718,7 @@ export default async function Campanha({ params }: PageProps<"/o/[org]/campanhas
               )}
               {!c.meta_campaign_id && (
                 <LinhaAcao titulo="Excluir rascunho" texto="Apaga o rascunho e os arquivos enviados. Nada foi criado na Meta.">
-                  <Formulario acao={excluirRascunho} rotulo="Excluir rascunho" variante="perigo" confirmar="Excluir este rascunho e os arquivos enviados?" className="flex flex-col items-end gap-2">
+                  <Formulario acao={excluirRascunho} rotulo="Excluir rascunho" icone={<IconeLixeira tamanho={16} />} variante="perigo" confirmar="Excluir este rascunho e os arquivos enviados?" className="flex flex-col items-end gap-2">
                     {hidden}
                     <input type="hidden" name="slug" value={slug} />
                   </Formulario>

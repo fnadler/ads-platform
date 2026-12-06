@@ -181,3 +181,25 @@ export const IconeReticencias = (p: P) => (
     <circle cx="19" cy="12" r="1.2" fill="currentColor" />
   </Base>
 );
+export const IconePausa = (p: P) => (
+  <Base {...p}>
+    <path d="M9 5v14M15 5v14" />
+  </Base>
+);
+export const IconeLixeira = (p: P) => (
+  <Base {...p}>
+    <path d="M4 7h16M10 11v6M14 11v6" />
+    <path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" />
+  </Base>
+);
+export const IconeCalendario = (p: P) => (
+  <Base {...p}>
+    <rect x="3.5" y="5" width="17" height="15" rx="2" />
+    <path d="M3.5 10h17M8 3v4M16 3v4" />
+  </Base>
+);
+export const IconeTransferir = (p: P) => (
+  <Base {...p}>
+    <path d="M4 8h14l-3.5-3.5M20 16H6l3.5 3.5" />
+  </Base>
+);

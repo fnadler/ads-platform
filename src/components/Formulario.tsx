@@ -16,6 +16,7 @@ export function Formulario({
   className,
   confirmar,
   id,
+  icone,
 }: {
   acao: (anterior: Resultado, dados: FormData) => Promise<Resultado>;
   children?: ReactNode;
@@ -25,6 +26,8 @@ export function Formulario({
   confirmar?: string;
   /** Para campos que ficam fora do formulário (atributo form), como numa linha de tabela. */
   id?: string;
+  /** Ícone antes do rótulo do botão. */
+  icone?: ReactNode;
 }) {
   const [estado, enviar, enviando] = useActionState(acao, null);
   return (
@@ -39,6 +42,7 @@ export function Formulario({
       {children}
       <div>
         <Botao type="submit" variante={variante} disabled={enviando}>
+          {!enviando && icone}
           {enviando ? "Enviando…" : rotulo}
         </Botao>
       </div>

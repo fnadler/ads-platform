@@ -2,7 +2,7 @@
 
 /* eslint-disable @next/next/no-img-element -- miniaturas vêm de URL assinada do Storage, que expira */
 import { useActionState, useState } from "react";
-import { IconeLapis, IconeMais, IconePlay } from "@/components/Icones";
+import { IconeEnviar, IconeLapis, IconeMais, IconePlay } from "@/components/Icones";
 import { Modal } from "@/components/Modal";
 import { Aviso, Botao, Campo, classeAreaTexto, Selecao } from "@/components/ui";
 import { editarAnuncio } from "@/lib/publicacao/acoes";
@@ -27,7 +27,8 @@ export interface Peca {
 function Midia({ peca, grande }: { peca: Peca; grande?: boolean }) {
   if (grande && peca.video)
     return <video src={peca.video} controls autoPlay playsInline className="mx-auto block max-h-[70dvh] w-auto max-w-full rounded-md bg-black" poster={peca.imagem ?? undefined} />;
-  if (peca.imagem) return <img src={peca.imagem} alt="" className={`block h-auto w-full rounded-[inherit] ${grande ? "mx-auto max-h-[70dvh] w-auto max-w-full rounded-md" : ""}`} />;
+  if (peca.imagem)
+    return <img src={peca.imagem} alt="" className={grande ? "mx-auto block h-auto max-h-[70dvh] w-auto max-w-full rounded-md" : "block h-auto w-full rounded-[inherit]"} />;
   if (peca.video) return <video src={`${peca.video}#t=0.1`} muted playsInline preload="metadata" className="block h-auto w-full rounded-[inherit]" />;
   return <div className="aspect-square w-full bg-sunken" />;
 }
@@ -60,15 +61,22 @@ export function VerAnuncio({ peca, className = "w-14" }: { peca: Peca; className
           <div className="min-w-0">
             <Midia peca={peca} grande />
           </div>
-          <div className="flex flex-col gap-3 text-sm">
-            {peca.texto ? <p className="whitespace-pre-line text-ink">{peca.texto}</p> : <p className="text-ink-3">Sem texto principal lido.</p>}
-            {(peca.titulo || peca.chamada) && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-surface-2 p-3">
-                {peca.titulo && <span className="font-[550] text-ink">{peca.titulo}</span>}
-                {peca.chamada && <span className="rounded-md border border-line-strong px-3 py-1.5 text-xs font-[550] text-ink">{peca.chamada}</span>}
+          <dl className="flex flex-col gap-4 text-sm">
+            <div className="flex flex-col gap-1">
+              <dt className="text-xs font-[550] text-ink-3">Legenda</dt>
+              <dd className="whitespace-pre-line text-ink">{peca.texto || <span className="text-ink-3">Sem legenda lida.</span>}</dd>
+            </div>
+            <div className="flex flex-col gap-1">
+              <dt className="text-xs font-[550] text-ink-3">Título</dt>
+              <dd className="font-[550] text-ink">{peca.titulo || <span className="font-normal text-ink-3">Sem título.</span>}</dd>
+            </div>
+            {peca.chamada && (
+              <div className="flex flex-col items-start gap-1">
+                <dt className="text-xs font-[550] text-ink-3">Botão</dt>
+                <dd className="rounded-md border border-line-strong px-3 py-1.5 text-xs font-[550] text-ink">{peca.chamada}</dd>
               </div>
             )}
-          </div>
+          </dl>
         </div>
       </Modal>
     </>
@@ -84,6 +92,8 @@ export interface CriativoEditavel {
   titulo: string;
   chamada: string;
   url_destino: string | null;
+  /** Reprovado ou com erro: aí o padrão é pausar já. */
+  comProblema?: boolean;
 }
 
 /** Editar um anúncio publicado numa janela: muda os textos e publica a versão nova; a atual é pausada. */
@@ -127,6 +137,7 @@ function FormEdicao({
   fechar: () => void;
 }) {
   const [estado, enviar, enviando] = useActionState(editarAnuncio, null);
+  const [troca, setTroca] = useState<"na_aprovacao" | "agora">(criativo.comProblema ? "agora" : "na_aprovacao");
   if (estado?.mensagem)
     return (
       <div className="flex flex-col gap-3">
@@ -151,7 +162,7 @@ function FormEdicao({
       </div>
       <div className="flex flex-col gap-3">
         <label className="flex flex-col gap-1.5 text-sm">
-          <span className="font-[550] text-ink">Texto principal</span>
+          <span className="font-[550] text-ink">Legenda</span>
           <textarea name="texto" defaultValue={criativo.texto} rows={6} className={classeAreaTexto} />
         </label>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -173,17 +184,42 @@ function FormEdicao({
           ajuda="Em branco, usa a página da campanha."
         />
         <Campo rotulo="Nome da versão nova" name="nome" defaultValue={criativo.nome} required ajuda="É o nome que aparece no Desempenho." />
+        <fieldset className="flex flex-col gap-2 text-sm">
+          <legend className="mb-1.5 font-[550] text-ink">Quando pausar “{criativo.nomeAtual}”?</legend>
+          {(
+            [
+              ["na_aprovacao", "Quando a Meta aprovar o novo", "O anúncio atual segue no ar enquanto o novo está em análise, sem dias parados. Por algumas horas os dois dividem a verba."],
+              ["agora", "Agora, assim que o novo for criado", "Bom quando o atual foi reprovado, tem erro ou não deve mais aparecer. Até a Meta aprovar o novo, nenhuma das duas versões aparece."],
+            ] as const
+          ).map(([valor, rotulo, ajuda]) => (
+            <label
+              key={valor}
+              className={`flex cursor-pointer gap-3 rounded-md border p-3 transition-colors ${troca === valor ? "border-accent bg-accent-soft" : "border-line hover:border-line-strong"}`}
+            >
+              <input type="radio" name="troca" value={valor} checked={troca === valor} onChange={() => setTroca(valor)} className="mt-0.5 accent-[var(--color-accent)]" />
+              <span className="flex flex-col gap-0.5">
+                <span className="font-[550] text-ink">{rotulo}</span>
+                <span className="text-ink-2">{ajuda}</span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
         <div className="rounded-md bg-surface-2 p-4 text-sm text-ink">
           <span className="font-[550]">O que vai acontecer</span>
           <ol className="mt-1.5 flex list-decimal flex-col gap-1 pl-5">
             <li>A Meta não deixa mudar um anúncio publicado: o sistema cria um anúncio novo, com a mesma mídia e estes textos, em cada público da campanha.</li>
-            <li>“{criativo.nomeAtual}” é pausado assim que o novo for criado. O histórico dele continua no Desempenho.</li>
-            <li>O novo passa pela análise da Meta antes de começar a aparecer (costuma levar de minutos a algumas horas).</li>
+            <li>O novo passa pela análise da Meta (costuma levar de minutos a algumas horas).</li>
+            {troca === "agora" ? (
+              <li>“{criativo.nomeAtual}” é pausado assim que o novo for criado. O histórico dele continua no Desempenho.</li>
+            ) : (
+              <li>Quando o novo for aprovado e começar a aparecer, “{criativo.nomeAtual}” é pausado (o sistema confere a cada 10 minutos). Se a Meta não aprovar em 3 dias, o atual continua no ar.</li>
+            )}
           </ol>
         </div>
         {estado?.erro && <Aviso tom="erro">{estado.erro}</Aviso>}
         <div className="flex flex-wrap gap-2">
           <Botao type="submit" variante="peso" disabled={enviando}>
+            {!enviando && <IconeEnviar tamanho={16} />}
             {enviando ? "Enviando à Meta…" : "Publicar edição"}
           </Botao>
           <Botao type="button" variante="fantasma" onClick={fechar}>

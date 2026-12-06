@@ -498,6 +498,7 @@ export async function editarAnuncio(_: Resultado, dados: FormData): Promise<Resu
   const v = Criativo.safeParse(Object.fromEntries(dados));
   if (!v.success) return { erro: v.error.issues[0].message };
   const { organizacao_id: orgId, id, ...campos } = v.data;
+  const troca = dados.get("troca") === "na_aprovacao" ? "na_aprovacao" : "agora";
   try {
     const { usuario, supabase } = await acessoOrganizacao(orgId, "gestor");
     const admin = criarClienteAdmin();
@@ -516,7 +517,7 @@ export async function editarAnuncio(_: Resultado, dados: FormData): Promise<Resu
     const pendente = (todos ?? []).find((x) => x.substitui_criativo_id === id && x.status !== "criado");
     let edicaoId: string;
     if (pendente) {
-      const { error } = await admin.from("criativos_assistente").update({ ...novos, status: "processado", erro: null }).eq("id", pendente.id);
+      const { error } = await admin.from("criativos_assistente").update({ ...novos, troca, status: "processado", erro: null }).eq("id", pendente.id);
       if (error) return { erro: error.message };
       edicaoId = pendente.id;
     } else {
@@ -537,6 +538,7 @@ export async function editarAnuncio(_: Resultado, dados: FormData): Promise<Resu
           meta_image_hash: c.meta_image_hash,
           meta_thumb_url: c.meta_thumb_url,
           substitui_criativo_id: id,
+          troca,
         })
         .select("id")
         .single();
@@ -558,7 +560,10 @@ export async function editarAnuncio(_: Resultado, dados: FormData): Promise<Resu
     await supabase.rpc("registrar_auditoria", { p_org: orgId, p_acao: "campanha.anuncio_editado", p_detalhes: { campanha: c.campanha_id, original: id, edicao: edicaoId, por: usuario.id } });
     refresh();
     return {
-      mensagem: `Edição enviada. Em até 1 minuto o anúncio novo é criado na Meta e “${c.nome}” é pausado. O novo passa pela análise da Meta antes de começar a aparecer.`,
+      mensagem:
+        troca === "na_aprovacao"
+          ? `Edição enviada. Em até 1 minuto o anúncio novo é criado na Meta e vai para a análise dela. “${c.nome}” continua no ar e é pausado quando o novo for aprovado e começar a veicular.`
+          : `Edição enviada. Em até 1 minuto o anúncio novo é criado na Meta e “${c.nome}” é pausado. O novo passa pela análise da Meta antes de começar a aparecer.`,
     };
   } catch (e) {
     return { erro: mensagem(e) };
