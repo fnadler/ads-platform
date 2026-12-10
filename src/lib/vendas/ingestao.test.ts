@@ -35,6 +35,15 @@ describe("cadastro iniciado", () => {
   });
 });
 
+describe("etapa no produto", () => {
+  it("aceita a etapa com nome e ordem e recusa chave fora do padrão", () => {
+    expect(Evento.safeParse({ tipo: "etapa", id_externo: "u1", etapa: "loja_dados", rotulo: "Preencheu a loja", ordem: "20" }).success).toBe(true);
+    expect(Evento.safeParse({ tipo: "etapa", id_externo: "u1", etapa: "pagamento_aberto" }).success).toBe(true);
+    expect(Evento.safeParse({ tipo: "etapa", id_externo: "u1", etapa: "Loja Dados" }).success).toBe(false);
+    expect(Evento.safeParse({ tipo: "etapa", etapa: "loja_dados" }).success).toBe(false);
+  });
+});
+
 describe("dados pessoais", () => {
   it("hash do e-mail ignora caixa e espaços; telefone ganha o 55", () => {
     expect(hashEmail(" Cliente@Exemplo.com ")).toBe(hashEmail("cliente@exemplo.com"));

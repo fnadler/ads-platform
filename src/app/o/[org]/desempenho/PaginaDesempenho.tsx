@@ -15,6 +15,7 @@ import { carregarRastreio } from "@/lib/rastreio/situacao";
 import { comDias, diaNoFuso, lerDias } from "@/lib/periodo";
 import { rotaDesempenho, rotaOrg } from "@/lib/rotas";
 import { contarIniciados } from "@/lib/vendas/iniciados";
+import { contarEtapas } from "@/lib/vendas/etapas";
 import { carregarLeadsVendas } from "@/lib/vendas/lista";
 import { carregarContextoAcoes, carregarExperiencia, carregarPecas, carregarVelocidade } from "./carregar";
 import { ABAS, DetalheCampanha, type Aba } from "./DetalheCampanha";
@@ -114,7 +115,7 @@ export async function PaginaDesempenho({ slug, busca, campanha }: { slug: string
   };
   // Só a aba aberta carrega o que é dela: as peças dos anúncios ou o Clarity das visitas da campanha.
   const assinatura = org.funil === "cadastro_teste_venda";
-  const [pecas, experiencia, velocidade, acoes, leadsVendas, balanco, mensalidade, iniciados] = await Promise.all([
+  const [pecas, experiencia, velocidade, acoes, leadsVendas, balanco, mensalidade, iniciados, etapas] = await Promise.all([
     campanha && aba === "anuncios"
       ? carregarPecas(
           supabase,
@@ -140,6 +141,8 @@ export async function PaginaDesempenho({ slug, busca, campanha }: { slug: string
     assinatura ? carregarMensalidade(supabase, org.id) : null,
     // Quem começou o cadastro no período (evento opcional cadastro_iniciado): um passo a mais no caminho.
     campanha && org.funil !== "venda_direta" ? contarIniciados(supabase, org.id, { desde: inicioDoDia(de, org.fuso), campanha }) : null,
+    // Etapas dentro do produto (evento opcional etapa): onde os cadastros param antes da venda.
+    campanha && aba === "geral" && org.funil !== "venda_direta" ? contarEtapas(supabase, org.id, { campanha, de, ate }) : null,
   ]);
   // Sem dados no período, o nome vem da leitura dos anúncios; a ponte leva à montagem, se a campanha nasceu aqui.
   const [nomeLido, montadaId] = campanha
@@ -249,6 +252,7 @@ export async function PaginaDesempenho({ slug, busca, campanha }: { slug: string
           leadsVendas={leadsVendas}
           balanco={balanco}
           iniciados={iniciados}
+          etapas={etapas}
           mensalidade={mensalidade}
           rotasGerenciar={
             gestor

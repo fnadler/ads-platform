@@ -68,6 +68,17 @@ const EventoCancelado = z.object({
 });
 const EventoReativado = EventoCancelado.extend({ tipo: z.literal("teste_reativado") });
 
+// Um passo dentro do produto (ex.: "loja_dados", "pagamento_aberto"). Vale a primeira vez de cada pessoa; o
+// nome e a ordem, opcionais, definem como a etapa aparece no funil da campanha.
+const EventoEtapa = z.object({
+  tipo: z.literal("etapa"),
+  id_externo: z.string().trim().min(1).max(200), // do lead
+  etapa: z.string().trim().regex(/^[a-z0-9_]{1,60}$/, "Use letras minúsculas, números e _ (até 60)."),
+  rotulo: texto(80),
+  ordem: z.coerce.number().int().min(0).max(1000).optional(),
+  ocorrido_em: quando,
+});
+
 const EventoVenda = z.object({
   tipo: z.enum(["venda", "reembolso", "chargeback", "venda_pendente", "venda_expirada"]),
   id_externo: z.string().trim().min(1).max(200), // da venda/pedido
@@ -81,7 +92,7 @@ const EventoVenda = z.object({
   atribuicao: Atribuicao.optional(),
 });
 
-export const Evento = z.discriminatedUnion("tipo", [EventoLead, EventoCadastroIniciado, EventoTeste, EventoCancelado, EventoReativado, EventoVenda]);
+export const Evento = z.discriminatedUnion("tipo", [EventoLead, EventoCadastroIniciado, EventoTeste, EventoCancelado, EventoReativado, EventoEtapa, EventoVenda]);
 export type Evento = z.infer<typeof Evento>;
 export const CorpoWebhook = z.union([z.object({ eventos: z.array(z.unknown()).min(1).max(500) }), z.record(z.string(), z.unknown())]);
 
@@ -134,7 +145,9 @@ const chaveDe = (e: Evento) =>
       ? `lead:${e.id_externo}`
       : e.tipo === "teste_iniciado"
         ? `teste:${e.id_externo}`
-        : `${e.tipo}:${e.id_externo}`;
+        : e.tipo === "etapa"
+          ? `etapa:${e.etapa}:${e.id_externo}`
+          : `${e.tipo}:${e.id_externo}`;
 
 /** Chave do cadastro iniciado: o id_externo enviado ou, sem ele, o hash do e-mail (ou do telefone). */
 const idIniciado = (e: Extract<Evento, { tipo: "cadastro_iniciado" }>) => e.id_externo ?? `h:${hashEmail(e.email) ?? hashTelefone(e.telefone)}`;
@@ -243,6 +256,32 @@ async function aplicarEvento(ctx: Contexto, e: Evento): Promise<void> {
     const { data: lead } = await ctx.admin.from("leads").select("id, teste_iniciado_em").eq("organizacao_id", ctx.organizacaoId).eq("id_externo", e.id_externo).maybeSingle();
     if (lead?.teste_iniciado_em) return; // vale o primeiro
     await upsertLead(ctx, { id_externo: e.id_externo, teste_iniciado_em: em(e.ocorrido_em), ...(lead ? {} : { criado_em: em(e.ocorrido_em) }) });
+    await registrarEvento(ctx, chaveDe(e), e);
+    return;
+  }
+
+  if (e.tipo === "etapa") {
+    if (e.rotulo || e.ordem !== undefined) {
+      const { data: def } = await ctx.admin.from("etapas_produto").select("rotulo, ordem").eq("organizacao_id", ctx.organizacaoId).eq("etapa", e.etapa).maybeSingle();
+      const { error } = await ctx.admin.from("etapas_produto").upsert(
+        { organizacao_id: ctx.organizacaoId, etapa: e.etapa, rotulo: e.rotulo ?? def?.rotulo ?? e.etapa, ordem: e.ordem ?? def?.ordem ?? 100, atualizado_em: agora },
+        { onConflict: "organizacao_id,etapa" },
+      );
+      if (error) throw new Error(error.message);
+    } else {
+      // Etapa nova sem nome: aparece com a própria chave até um evento trazer o nome.
+      const { error } = await ctx.admin.from("etapas_produto").upsert({ organizacao_id: ctx.organizacaoId, etapa: e.etapa, rotulo: e.etapa }, { onConflict: "organizacao_id,etapa", ignoreDuplicates: true });
+      if (error) throw new Error(error.message);
+    }
+    // Vale a primeira vez (um reenvio com data mais antiga, como uma carga do histórico, corrige a data).
+    const ocorrido = em(e.ocorrido_em);
+    const { data: atual } = await ctx.admin.from("lead_etapas").select("id, ocorrido_em").eq("organizacao_id", ctx.organizacaoId).eq("id_externo", e.id_externo).eq("etapa", e.etapa).maybeSingle();
+    const { error } = atual
+      ? Date.parse(ocorrido) < Date.parse(atual.ocorrido_em)
+        ? await ctx.admin.from("lead_etapas").update({ ocorrido_em: ocorrido }).eq("id", atual.id)
+        : { error: null }
+      : await ctx.admin.from("lead_etapas").insert({ organizacao_id: ctx.organizacaoId, conexao_id: ctx.conexaoId, id_externo: e.id_externo, etapa: e.etapa, ocorrido_em: ocorrido });
+    if (error) throw new Error(error.message);
     await registrarEvento(ctx, chaveDe(e), e);
     return;
   }

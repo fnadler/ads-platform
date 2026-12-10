@@ -19,6 +19,7 @@ import type { Balanco, Recomendacao } from "@/lib/balanco/modelo";
 import { mesesParaPagar, textoMeses } from "@/lib/payback";
 import { novoPublicoFunil } from "@/lib/publicos/modelo";
 import type { LeadsVendas } from "@/lib/vendas/lista";
+import { maiorPerda, type EtapasProduto } from "@/lib/vendas/etapas";
 import { TabelaLeads, TabelaVendas } from "@/components/ListaLeadsVendas";
 import { Termo } from "@/components/Termo";
 import { somar, zero, type Linha, type Soma } from "./soma";
@@ -78,6 +79,8 @@ export interface DadosDetalhe {
   balanco?: Balanco | null;
   /** Cadastros iniciados no período (evento cadastro_iniciado), quando o site manda. */
   iniciados?: { total: number; concluidos: number } | null;
+  /** Etapas dentro do produto (evento etapa), quando o site manda (só na aba Geral). */
+  etapas?: EtapasProduto | null;
   /** Para onde levam as recomendações do balanço (só para gestor; quem só lê não tem Gerenciar). */
   rotasGerenciar?: Record<NonNullable<Recomendacao["link"]>, string> | null;
 }
@@ -345,6 +348,8 @@ function AbaGeral(d: DadosDetalhe) {
         <CaminhoCampanha d={d} />
       </Secao>
 
+      {d.etapas && <EtapasDoProduto etapas={d.etapas} />}
+
       <Indicadores className={`grid-cols-1 sm:grid-cols-3`}>
         {direta ? (
           <Indicador rotulo="Investido" valor={moeda(t.gasto, d.moeda)} detalhe="na Meta, no período" explica="investido" />
@@ -380,6 +385,57 @@ function AbaGeral(d: DadosDetalhe) {
 
       <OQueMudou d={d} />
     </>
+  );
+}
+
+/**
+ * Dentro do produto: dos cadastros da campanha no período, quantos chegaram a cada passo que o site informa
+ * (evento etapa). Barras proporcionais aos cadastros e a maior perda destacada, para ver onde as pessoas param.
+ */
+function EtapasDoProduto({ etapas }: { etapas: EtapasProduto }) {
+  const base = etapas.cadastros;
+  const perda = maiorPerda(etapas);
+  const passos = [{ etapa: "_cadastros", rotulo: "Cadastros", pessoas: base }, ...etapas.etapas];
+  return (
+    <Secao titulo="Depois do cadastro">
+      <p className="-mt-1 max-w-3xl text-sm text-ink-2">
+        Dos {inteiro(base)} cadastros desta campanha no período, quantos chegaram a cada passo dentro do produto.
+        {perda && (
+          <>
+            {" "}
+            A maior perda está entre <strong className="text-ink">{perda.de}</strong> e <strong className="text-ink">{perda.para}</strong>: {inteiro(perda.perdidos)}{" "}
+            {perda.perdidos === 1 ? "pessoa parou" : "pessoas pararam"} ali.
+          </>
+        )}
+      </p>
+      <ol className="flex flex-col divide-y divide-line overflow-hidden rounded-lg border border-line bg-surface shadow-card">
+        {passos.map((p, i) => {
+          const anterior = i > 0 ? passos[i - 1] : null;
+          const naPerda = !!perda && p.rotulo === perda.para && anterior?.rotulo === perda.de;
+          const largura = base ? Math.max(Math.min(p.pessoas / base, 1) * 100, p.pessoas ? 1.5 : 0) : 0;
+          return (
+            <li key={p.etapa} className={`grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5 px-5 py-3 sm:grid-cols-[minmax(10rem,14rem)_minmax(0,1fr)_auto] ${naPerda ? "bg-warn-soft" : ""}`}>
+              <span className="flex min-w-0 items-center gap-1.5 text-sm font-[550] text-ink">
+                {i > 0 && <IconeSeta tamanho={12} className="shrink-0 text-ink-3" />}
+                <span className="[overflow-wrap:anywhere]">{p.rotulo}</span>
+              </span>
+              <span className="col-span-2 row-start-2 h-2 overflow-hidden rounded-full bg-surface-2 sm:col-span-1 sm:row-start-auto" aria-hidden>
+                <span className={`block h-full rounded-full ${naPerda ? "bg-warn" : "bg-accent"}`} style={{ width: `${largura}%` }} />
+              </span>
+              <span className="flex flex-col items-end text-right">
+                <span className="num text-base font-[650] text-ink">{inteiro(p.pessoas)}</span>
+                {anterior && (
+                  // Uma etapa pode ter mais gente que a anterior (quem pulou um passo): aí vale a conta sobre os cadastros.
+                  <span className={`text-xs ${naPerda ? "font-[600] text-warn" : "text-ink-3"}`}>
+                    {p.pessoas <= anterior.pessoas ? `${pct(razao(p.pessoas, anterior.pessoas), 0)} da etapa anterior` : `${pct(razao(p.pessoas, base), 0)} dos cadastros`}
+                  </span>
+                )}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </Secao>
   );
 }
 
